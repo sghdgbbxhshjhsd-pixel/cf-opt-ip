@@ -2,6 +2,18 @@
 
 一个单文件命令行工具：拉取 Cloudflare 官方 IP 段，全样本测延迟、筛地区、再测速，帮你挑出**当前网络下**最快的 Cloudflare IP。
 
+## 下载
+
+在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.0.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.0.0)：
+
+| 文件 | 用在哪 | 怎么用 |
+|---|---|---|
+| `cf-opt-ip-windows-amd64.exe` | Windows 电脑 | 双击就能跑 |
+| `cf-opt-ip-ish-386` | iPhone（iSH） | iSH 里 `chmod +x` 后直接跑 |
+| `cf-opt-ip-ish.sh` | iPhone（iSH） | iSH 里 `sh cf-opt-ip-ish.sh`，纯 shell + curl，不需要任何二进制文件 |
+
+详细用法往下看。
+
 流程分三步走：
 
 1. **第 1 步，测延迟选可用 IP**：从 `https://www.cloudflare.com/ips-v4` 拉取官方 IPv4 段（失败时用 `https://api.cloudflare.com/client/v4/ips` 备用接口），**全样本：把每个段拆成 /24 子段，每个 /24 取 1 个代表 IP（默认 `.128`），15 个官方段共覆盖 5956 个 /24 段**。每个 IP 直连 TCP 443 测延迟，再请求 `https://<IP>/cdn-cgi/trace`（Host / SNI 均为 `speed.cloudflare.com`）拿到 `colo=` 机场代码，两个都失败的 IP 直接丢弃。
