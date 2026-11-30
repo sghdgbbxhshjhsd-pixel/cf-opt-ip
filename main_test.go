@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,40 @@ func TestSamplePrefix(t *testing.T) {
 	if got := samplePrefix("173.245.48.0/20", 1); len(got) != 16 {
 		t.Fatalf("/20 want 16 ips, got %d", len(got))
 	}
+}
+
+func TestSampleEvenQuick(t *testing.T) {
+	// 快速模式：每 CIDR 均匀取 8 个，/22 应得 8 个，均匀分布且避开 .0/.255
+	ips := sampleEven(mustPrefix(t, "103.21.244.0/22"), 8)
+	if len(ips) != 8 {
+		t.Fatalf("want 8 ips, got %d: %v", len(ips), ips)
+	}
+	for _, ip := range ips {
+		if !strings.HasPrefix(ip, "103.21.24") {
+			t.Fatalf("ip %s not in 103.21.244.0/22", ip)
+		}
+		if strings.HasSuffix(ip, ".0") || strings.HasSuffix(ip, ".255") {
+			t.Fatalf("sample should not be network/broadcast address: %s", ip)
+		}
+	}
+	// 15 个官方段每段 8 个，快速模式总数应为 120
+	cidrs := []string{"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"}
+	total := 0
+	for _, c := range cidrs {
+		total += len(sampleEven(mustPrefix(t, c), 8))
+	}
+	if total != 120 {
+		t.Fatalf("quick mode total = %d, want 120", total)
+	}
+}
+
+func mustPrefix(t *testing.T, s string) netip.Prefix {
+	t.Helper()
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		t.Fatalf("ParsePrefix %s: %v", s, err)
+	}
+	return p
 }
 
 func TestParseRegionFilter(t *testing.T) {

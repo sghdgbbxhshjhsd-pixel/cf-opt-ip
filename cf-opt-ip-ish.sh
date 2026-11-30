@@ -4,13 +4,15 @@
 # 在 iPhone 的 iSH 里运行：
 #   apk add curl
 #   sh cf-opt-ip-ish.sh
-# 默认流程：全样本（每 /24 段取 1 个代表 IP，约 5956 个）先测延迟选可用 IP，
+# 默认快速模式：每 CIDR 均匀取 8 个 IP（共约 120 个），先测延迟选可用 IP，
 # 再筛亚太热门地区（香港、日本、新加坡、韩国），按延迟排序取前 10 个测速。
+# 想跑全样本（每 /24 段取 1 个代表 IP，约 5956 个）就加 --full，慢很多。
 #
 # 参数：
 #   --region 亚太    地区筛选，默认 亚太；--region 全部 不筛选；也支持 HKG、香港 等
 #   --top 5          测速的 IP 数量（默认 10）
 #   --conc 20        延迟测试并发数（默认 20，iSH 模拟器慢，别调太高）
+#   --full           全样本模式：每 /24 段取 1 个代表 IP（约 5956 个），跑得久
 #
 # 环境变量（一般不用管）：
 #   LIMIT_IPS=40     只测前 N 个 IP（用来快速验证脚本能不能跑）
@@ -19,6 +21,7 @@
 REGION="亚太"
 TOP=10
 CONC=20
+FULL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -28,7 +31,8 @@ while [ $# -gt 0 ]; do
     --top=*) TOP="${1#--top=}"; shift ;;
     --conc) CONC="$2"; shift 2 ;;
     --conc=*) CONC="${1#--conc=}"; shift ;;
-    --help|-h) sed -n '2,14p' "$0"; exit 0 ;;
+    --full) FULL=1; shift ;;
+    --help|-h) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "未知参数: $1（用 --help 看用法）"; exit 1 ;;
   esac
 done
@@ -75,7 +79,9 @@ fi
 printf '%s\n' "$CIDRS" | grep '/' > "$TMP/cidrs.txt" || { echo "错误：没拿到 IP 段，请检查网络"; exit 1; }
 echo "IPv4 段：$(wc -l < "$TMP/cidrs.txt" | tr -d ' ') 个"
 
-# ---- 生成待测 IP：每个 /24 段取 1 个代表 IP（.128）----
+# ---- 生成待测 IP ----
+# 默认快速模式：每 CIDR 均匀取 8 个代表 IP（共约 120 个），iSH 上几分钟能跑完。
+# --full 全样本模式：每个 /24 段取 1 个代表 IP（.128），共约 5956 个。
 : > "$TMP/ips.txt"
 while read -r cidr; do
   [ -z "$cidr" ] && continue
@@ -83,24 +89,40 @@ while read -r cidr; do
   a=${ip%%.*}; rest=${ip#*.}; b=${rest%%.*}; rest=${rest#*.}
   c=${rest%%.*}; d=${rest#*.}
   base=$(( (a << 24) + (b << 16) + (c << 8) + d ))
-  if [ "$prefix" -lt 24 ]; then
-    n=$(( 1 << (24 - prefix) ))
-    s=0
-    while [ $s -lt $n ]; do
-      v=$(( base + s * 256 + 128 ))
+  if [ "$FULL" -eq 1 ]; then
+    if [ "$prefix" -lt 24 ]; then
+      n=$(( 1 << (24 - prefix) ))
+      s=0
+      while [ $s -lt $n ]; do
+        v=$(( base + s * 256 + 128 ))
+        printf '%d.%d.%d.%d\n' $(( (v >> 24) & 255 )) $(( (v >> 16) & 255 )) $(( (v >> 8) & 255 )) $(( v & 255 )) >> "$TMP/ips.txt"
+        s=$((s + 1))
+      done
+    else
+      v=$(( base + 128 ))
       printf '%d.%d.%d.%d\n' $(( (v >> 24) & 255 )) $(( (v >> 16) & 255 )) $(( (v >> 8) & 255 )) $(( v & 255 )) >> "$TMP/ips.txt"
-      s=$((s + 1))
-    done
+    fi
   else
-    v=$(( base + 128 ))
-    printf '%d.%d.%d.%d\n' $(( (v >> 24) & 255 )) $(( (v >> 16) & 255 )) $(( (v >> 8) & 255 )) $(( v & 255 )) >> "$TMP/ips.txt"
+    # 快速模式：在整个 CIDR 内均匀取 8 个点，避开网络地址和广播地址
+    total=$(( 1 << (32 - prefix) ))
+    i=0
+    while [ $i -lt 8 ]; do
+      off=$(( (2 * i + 1) * total / 16 ))
+      v=$(( base + off ))
+      printf '%d.%d.%d.%d\n' $(( (v >> 24) & 255 )) $(( (v >> 16) & 255 )) $(( (v >> 8) & 255 )) $(( v & 255 )) >> "$TMP/ips.txt"
+      i=$((i + 1))
+    done
   fi
 done < "$TMP/cidrs.txt"
 if [ -n "$LIMIT_IPS" ]; then
   head -n "$LIMIT_IPS" "$TMP/ips.txt" > "$TMP/ips2.txt" && mv "$TMP/ips2.txt" "$TMP/ips.txt"
 fi
 TOTAL=$(wc -l < "$TMP/ips.txt" | tr -d ' ')
-echo "全样本：每 /24 段取样 1 个代表 IP，共得到 $TOTAL 个待测 IP"
+if [ "$FULL" -eq 1 ]; then
+  echo "全样本：每 /24 段取样 1 个代表 IP，共得到 $TOTAL 个待测 IP"
+else
+  echo "快速模式：每 CIDR 均匀取样 8 个 IP，共得到 $TOTAL 个待测 IP"
+fi
 echo
 
 # ---- 第 1 步：测延迟，选可用 IP ----
@@ -185,4 +207,4 @@ while read -r mbs ms colo ip; do
 done < "$TMP/ranked.txt"
 echo
 echo "已生成：result.csv（测速过的 IP 全表）、best.txt（前 3 名）"
-echo "注意：iSH 是 32 位 x86 模拟器，跑得比电脑慢很多，全样本约需十几分钟甚至更久，请保持 iSH 在前台。"
+echo "注意：iSH 是 32 位 x86 模拟器，跑得比电脑慢很多；默认是快速模式（约 120 个 IP），全样本（--full，约 5956 个）约需十几分钟甚至更久，请保持 iSH 在前台。"

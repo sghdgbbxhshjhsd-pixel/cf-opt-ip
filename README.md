@@ -4,7 +4,7 @@
 
 ## 下载
 
-在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.0.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.0.0)：
+在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.1.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.1.0)：
 
 | 文件 | 用在哪 | 怎么用 |
 |---|---|---|
@@ -54,6 +54,7 @@
 | `--region` | 亚太 | 地区筛选：地区组（`亚太`、`欧洲`、`北美`）、机场代码（`HKG,SIN`）、中文名（`香港`），`--region 全部` 不筛选 |
 | `--top` | 10 | 测速的 IP 数量（按延迟取前 N 个） |
 | `--sample` | 1 | 每个 /24 段取样的代表 IP 数；改成 2 就是每个 /24 取 2 个（约 11912 个 IP），跑得更久 |
+| `--quick` | 关闭 | 快速模式：每 CIDR 均匀取样 8 个 IP（共约 120 个），适合 iSH 等慢速环境 |
 | `--timeout` | 2 | TCP 连接超时（秒） |
 | `--out` | 当前目录 | 输出目录（`result.csv` 和 `best.txt`） |
 | `--ipv6` | 关闭 | 同时测试 Cloudflare IPv6 段 |
@@ -110,16 +111,20 @@
      unzip main
      ```
      没装 unzip 的话先装：`apk add unzip`。
-4. 跑脚本版（推荐，纯 shell + curl，不需要任何二进制文件）：
+4. 跑脚本版（推荐，纯 shell + curl，不需要任何二进制文件），**默认是快速模式**：每 CIDR 均匀取 8 个 IP（共约 120 个），几分钟能跑完：
    ```
    sh cf-opt-ip-ish.sh
    ```
-   或者跑二进制版：
+   想跑全样本（每 /24 段取 1 个代表 IP，约 5956 个）就加 `--full`，慢很多：
+   ```
+   sh cf-opt-ip-ish.sh --full
+   ```
+   或者跑二进制版（快速模式加 `--quick`，不加就是全样本）：
    ```
    chmod +x cf-opt-ip-ish-386
-   ./cf-opt-ip-ish-386
+   ./cf-opt-ip-ish-386 --quick
    ```
-   两个都是默认流程：全样本先测延迟选可用 IP，再筛亚太热门地区，按延迟排序取前 10 个测速。
+   两个都是默认流程：先测延迟选可用 IP，再筛亚太热门地区，按延迟排序取前 10 个测速。
 
 ### iSH 常用参数
 
@@ -128,13 +133,15 @@ sh cf-opt-ip-ish.sh --region 全部        # 不筛地区
 sh cf-opt-ip-ish.sh --region HKG         # 只要香港
 sh cf-opt-ip-ish.sh --top 5              # 只测速前 5 个
 sh cf-opt-ip-ish.sh --conc 10            # 并发改成 10（更稳，iSH 慢就调低）
+sh cf-opt-ip-ish.sh --full               # 全样本：每 /24 段取 1 个（约 5956 个），跑得久
+./cf-opt-ip-ish-386 --quick              # 二进制版快速模式（每 CIDR 取 8 个，约 120 个）
 ./cf-opt-ip-ish-386 --region 全部 --top 5
 ```
 
 ### iSH 注意事项
 
 - **iSH 只能跑 32 位 x86 程序**，所以二进制必须用 `cf-opt-ip-ish-386`，Windows 的 exe 和 64 位 Linux 版都不能用。
-- **慢**：iSH 是 32 位 x86 模拟器，比电脑慢很多，全样本 5956 个 IP 可能要十几分钟甚至更久。跑的时候 **iSH 必须留在前台，别切出去、别锁屏**，切后台会被系统挂起。
+- **慢**：iSH 是 32 位 x86 模拟器，比电脑慢很多。默认快速模式（约 120 个 IP）几分钟能跑完；全样本 5956 个 IP 可能要十几分钟甚至更久。跑的时候 **iSH 必须留在前台，别切出去、别锁屏**，切后台会被系统挂起。
 - **先快速验证**：第一次跑可以先只测 40 个 IP，看流程通不通：
   ```
   LIMIT_IPS=40 sh cf-opt-ip-ish.sh --region 全部 --top 2

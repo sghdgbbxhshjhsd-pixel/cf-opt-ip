@@ -147,6 +147,7 @@ func run() error {
 	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔")
 	top := flag.Int("top", 10, "测速的 IP 数量（按延迟取前 N 个）")
 	sample := flag.Int("sample", 1, "每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
+	quick := flag.Bool("quick", false, "快速模式：每 CIDR 均匀取样 8 个 IP（共约 120 个），适合 iSH 等慢速环境；和 --sample 互斥")
 	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）")
 	outDir := flag.String("out", ".", "输出目录（result.csv 和 best.txt）")
 	ipv6 := flag.Bool("ipv6", false, "同时测试 Cloudflare IPv6 段")
@@ -158,6 +159,7 @@ func run() error {
 		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe [--region 亚太] [--top 10] [--sample 1] [--timeout 2] [--out .] [--ipv6]")
 		fmt.Fprintln(out, "  默认流程：全样本（每个 /24 段取 1 个代表 IP，共约 5956 个）先测延迟选可用 IP，")
 		fmt.Fprintln(out, "  再筛亚太地区，按延迟排序取前 10 个测速，跑完约几分钟。")
+		fmt.Fprintln(out, "  加 --quick 改成快速模式：每 CIDR 均匀取 8 个 IP，共约 120 个，适合 iSH。")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "不传任何参数时使用全部默认值，可直接双击运行。")
 		fmt.Fprintln(out, "")
@@ -197,7 +199,7 @@ func run() error {
 		*sample, *top, *timeoutSec, *ipv6, regionText, *outDir)
 	fmt.Println()
 
-	ips, err := collectIPs(*sample, *ipv6)
+	ips, err := collectIPs(*sample, *ipv6, *quick)
 	if err != nil {
 		return err
 	}
@@ -277,7 +279,7 @@ func shouldPause() bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-func collectIPs(sample int, withIPv6 bool) ([]string, error) {
+func collectIPs(sample int, withIPv6 bool, quick bool) ([]string, error) {
 	fmt.Println("正在获取 Cloudflare 官方 IP 段...")
 	v4, err := getCIDRs(4)
 	if err != nil {
@@ -299,14 +301,27 @@ func collectIPs(sample int, withIPv6 bool) ([]string, error) {
 	seen := make(map[string]bool)
 	var ips []string
 	for _, cidr := range cidrs {
-		for _, ip := range samplePrefix(cidr, sample) {
+		var sampled []string
+		if quick {
+			// 快速模式：每 CIDR 均匀取 8 个，不拆 /24
+			if p, err := netip.ParsePrefix(cidr); err == nil {
+				sampled = sampleEven(p.Masked(), 8)
+			}
+		} else {
+			sampled = samplePrefix(cidr, sample)
+		}
+		for _, ip := range sampled {
 			if !seen[ip] {
 				seen[ip] = true
 				ips = append(ips, ip)
 			}
 		}
 	}
-	fmt.Printf("全样本：每 /24 段取样 %d 个代表 IP，共得到 %d 个待测 IP（覆盖全部 /24 段）\n", sample, len(ips))
+	if quick {
+		fmt.Printf("快速模式：每 CIDR 均匀取样 8 个 IP，共得到 %d 个待测 IP\n", len(ips))
+	} else {
+		fmt.Printf("全样本：每 /24 段取样 %d 个代表 IP，共得到 %d 个待测 IP（覆盖全部 /24 段）\n", sample, len(ips))
+	}
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("没有采样到任何 IP")
 	}
