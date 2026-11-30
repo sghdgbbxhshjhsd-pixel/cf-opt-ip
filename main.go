@@ -1,0 +1,841 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/csv"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	traceHost          = "speed.cloudflare.com"
+	traceURL           = "https://speed.cloudflare.com/cdn-cgi/trace"
+	downloadURL        = "https://speed.cloudflare.com/__down?bytes=20000000"
+	latencyConcurrency = 100
+	traceHTTPTimeout   = 5 * time.Second
+	speedPerIPLimit    = 15 * time.Second
+)
+
+var httpFetchClient = &http.Client{Timeout: 20 * time.Second}
+
+// coloNames 是常见 Cloudflare 机场代码对应的中文名，仅用于展示。
+var coloNames = map[string]string{
+	"HKG": "香港", "SIN": "新加坡", "NRT": "日本东京", "HND": "日本东京",
+	"KIX": "日本大阪", "ICN": "韩国首尔", "LAX": "美国洛杉矶", "SJC": "美国圣何塞",
+	"SEA": "美国西雅图", "SFO": "美国旧金山", "DFW": "美国达拉斯", "ORD": "美国芝加哥",
+	"IAD": "美国华盛顿", "EWR": "美国纽瓦克", "MIA": "美国迈阿密", "ATL": "美国亚特兰大",
+	"TPE": "台北", "KHH": "高雄", "YYZ": "加拿大多伦多", "LHR": "英国伦敦",
+	"CDG": "法国巴黎", "AMS": "荷兰阿姆斯特丹", "FRA": "德国法兰克福", "DXB": "阿联酋迪拜",
+	"KUL": "马来西亚吉隆坡", "CGK": "印尼雅加达", "MNL": "菲律宾马尼拉", "BKK": "泰国曼谷",
+	"SYD": "澳大利亚悉尼", "MEL": "澳大利亚墨尔本", "BNE": "澳大利亚布里斯班", "PER": "澳大利亚珀斯",
+	"AKL": "新西兰奥克兰", "BOM": "印度孟买", "DEL": "印度新德里", "MAA": "印度钦奈",
+	"HYD": "印度海得拉巴", "HAN": "越南河内", "SGN": "越南胡志明市", "DAC": "孟加拉达卡",
+	"CMB": "斯里兰卡科伦坡", "KHI": "巴基斯坦卡拉奇", "ISB": "巴基斯坦伊斯兰堡",
+	"UBN": "蒙古乌兰巴托", "GRU": "巴西圣保罗",
+}
+
+// 亚太地区机场代码组：只留热门的四个地方——香港、日本、新加坡、韩国。
+var apacColos = []string{
+	"HKG", "SIN", "NRT", "HND", "KIX", "ICN",
+}
+
+// 欧洲地区机场代码组。
+var europeColos = []string{
+	"LHR", "CDG", "AMS", "FRA", "MAD", "MXP", "ZRH", "VIE", "ARN", "OSL",
+	"CPH", "HEL", "DUB", "LIS", "ATH", "WAW", "PRG", "BUD", "IST",
+}
+
+// 北美地区机场代码组。
+var northAmericaColos = []string{
+	"LAX", "SJC", "SEA", "SFO", "DFW", "ORD", "IAD", "EWR", "MIA", "ATL",
+	"DEN", "PHX", "YYZ", "YVR", "YUL",
+}
+
+// regionAliases 把用户输入映射到机场代码。
+var regionAliases = map[string][]string{
+	"HKG": {"HKG"}, "HK": {"HKG"}, "HONGKONG": {"HKG"}, "香港": {"HKG"},
+	"SIN": {"SIN"}, "SG": {"SIN"}, "SINGAPORE": {"SIN"}, "新加坡": {"SIN"},
+	"NRT": {"NRT"}, "JP": {"NRT"}, "JAPAN": {"NRT"}, "日本": {"NRT"}, "东京": {"NRT"}, "TOKYO": {"NRT"},
+	"LAX": {"LAX"}, "US": {"LAX"}, "USA": {"LAX"}, "美国": {"LAX"}, "洛杉矶": {"LAX"}, "LOSANGELES": {"LAX"},
+	"ICN": {"ICN"}, "KR": {"ICN"}, "KOREA": {"ICN"}, "韩国": {"ICN"}, "首尔": {"ICN"}, "SEOUL": {"ICN"},
+	"TPE": {"TPE"}, "台北": {"TPE"}, "TAIPEI": {"TPE"},
+	"KHH": {"KHH"}, "高雄": {"KHH"}, "KAOHSIUNG": {"KHH"},
+	"HND": {"HND"}, "羽田": {"HND"},
+	"KIX": {"KIX"}, "大阪": {"KIX"}, "OSAKA": {"KIX"},
+	"SJC": {"SJC"}, "圣何塞": {"SJC"}, "SANJOSE": {"SJC"},
+	"SEA": {"SEA"}, "西雅图": {"SEA"}, "SEATTLE": {"SEA"},
+	"SFO": {"SFO"}, "旧金山": {"SFO"}, "SANFRANCISCO": {"SFO"},
+	"DFW": {"DFW"}, "达拉斯": {"DFW"}, "DALLAS": {"DFW"},
+	"ORD": {"ORD"}, "芝加哥": {"ORD"}, "CHICAGO": {"ORD"},
+	"IAD": {"IAD"}, "华盛顿": {"IAD"}, "WASHINGTON": {"IAD"},
+	"EWR": {"EWR"}, "纽瓦克": {"EWR"}, "NEWARK": {"EWR"},
+	"MIA": {"MIA"}, "迈阿密": {"MIA"}, "MIAMI": {"MIA"},
+	"ATL": {"ATL"}, "亚特兰大": {"ATL"}, "ATLANTA": {"ATL"},
+	"YYZ": {"YYZ"}, "多伦多": {"YYZ"}, "TORONTO": {"YYZ"},
+	"LHR": {"LHR"}, "伦敦": {"LHR"}, "LONDON": {"LHR"},
+	"CDG": {"CDG"}, "巴黎": {"CDG"}, "PARIS": {"CDG"},
+	"AMS": {"AMS"}, "阿姆斯特丹": {"AMS"}, "AMSTERDAM": {"AMS"},
+	"FRA": {"FRA"}, "法兰克福": {"FRA"}, "FRANKFURT": {"FRA"},
+	"DXB": {"DXB"}, "迪拜": {"DXB"}, "DUBAI": {"DXB"},
+	"KUL": {"KUL"}, "吉隆坡": {"KUL"}, "KUALALUMPUR": {"KUL"},
+	"CGK": {"CGK"}, "雅加达": {"CGK"}, "JAKARTA": {"CGK"},
+	"MNL": {"MNL"}, "马尼拉": {"MNL"}, "MANILA": {"MNL"},
+	"BKK": {"BKK"}, "曼谷": {"BKK"}, "BANGKOK": {"BKK"},
+	"SYD": {"SYD"}, "悉尼": {"SYD"}, "SYDNEY": {"SYD"},
+	"MEL": {"MEL"}, "墨尔本": {"MEL"}, "MELBOURNE": {"MEL"},
+	"GRU": {"GRU"}, "圣保罗": {"GRU"}, "SAOPAULO": {"GRU"},
+	// 地区组：一个名字对应一组机场代码。
+	"亚太": apacColos, "亚太地区": apacColos, "APAC": apacColos, "AP": apacColos,
+	"欧洲": europeColos, "欧洲地区": europeColos, "EU": europeColos, "EUROPE": europeColos,
+	"北美": northAmericaColos, "北美地区": northAmericaColos, "NA": northAmericaColos, "NORTHAMERICA": northAmericaColos,
+}
+
+type probeResult struct {
+	IP         string
+	LatencyMs  float64
+	Colo       string
+	Loc        string
+	SpeedMBs   float64
+	SpeedBytes int64
+}
+
+type regionFilter struct {
+	enabled bool
+	codes   map[string]bool
+	label   string // 地区组名（如“亚太”），有则优先用于显示
+}
+
+type countingWriter struct {
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	return len(p), nil
+}
+
+func main() {
+	err := run()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
+	}
+	if shouldPause() {
+		fmt.Print("\n运行结束，按回车键退出...")
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	}
+	if err != nil {
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔")
+	top := flag.Int("top", 10, "测速的 IP 数量（按延迟取前 N 个）")
+	sample := flag.Int("sample", 1, "每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
+	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）")
+	outDir := flag.String("out", ".", "输出目录（result.csv 和 best.txt）")
+	ipv6 := flag.Bool("ipv6", false, "同时测试 Cloudflare IPv6 段")
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		fmt.Fprintln(out, "Cloudflare IP 优选工具（Windows 命令行版）")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "用法:")
+		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe [--region 亚太] [--top 10] [--sample 1] [--timeout 2] [--out .] [--ipv6]")
+		fmt.Fprintln(out, "  默认流程：全样本（每个 /24 段取 1 个代表 IP，共约 5956 个）先测延迟选可用 IP，")
+		fmt.Fprintln(out, "  再筛亚太地区，按延迟排序取前 10 个测速，跑完约几分钟。")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "不传任何参数时使用全部默认值，可直接双击运行。")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "参数:")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if *sample < 1 {
+		*sample = 1
+	}
+	if *top < 1 {
+		*top = 1
+	}
+	if *timeoutSec < 1 {
+		*timeoutSec = 2
+	}
+	tcpTimeout := time.Duration(*timeoutSec) * time.Second
+	rf := parseRegionFilter(*regionRaw)
+
+	regionText := "全部"
+	if rf.enabled {
+		if rf.label != "" {
+			regionText = rf.label
+		} else {
+			keys := make([]string, 0, len(rf.codes))
+			for code := range rf.codes {
+				keys = append(keys, code)
+			}
+			sort.Strings(keys)
+			regionText = strings.Join(keys, ",")
+		}
+	}
+
+	fmt.Println("=== Cloudflare IP 优选工具 ===")
+	fmt.Printf("参数: sample=%d  top=%d  timeout=%ds  ipv6=%v  region=%s  out=%s\n",
+		*sample, *top, *timeoutSec, *ipv6, regionText, *outDir)
+	fmt.Println()
+
+	ips, err := collectIPs(*sample, *ipv6)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("第 1 步：测延迟，选可用 IP（TCP 443 + cdn-cgi/trace，并发 %d，TCP 超时 %ds）...\n", latencyConcurrency, *timeoutSec)
+	results := probeAll(ips, tcpTimeout)
+	fmt.Printf("延迟测试完成：保留 %d/%d 个可用 IP（TCP 和 trace 都失败的已丢弃）\n", len(results), len(ips))
+	if len(results) == 0 {
+		return fmt.Errorf("没有可用 IP，可能是当前网络无法连接 Cloudflare")
+	}
+
+	if rf.enabled {
+		filtered := filterByRegion(results, rf)
+		fmt.Printf("第 2 步：筛选地区（%s）后剩余 %d 个 IP\n", regionText, len(filtered))
+		results = filtered
+		if len(results) == 0 {
+			return fmt.Errorf("地区筛选后没有可用 IP，请检查 --region 参数")
+		}
+	} else {
+		printRegionSummary(results)
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].LatencyMs != results[j].LatencyMs {
+			return results[i].LatencyMs < results[j].LatencyMs
+		}
+		return results[i].IP < results[j].IP
+	})
+	if len(results) > *top {
+		results = results[:*top]
+	}
+
+	fmt.Printf("第 3 步：按延迟排序，取前 %d 个 IP 测速，每个下载 20MB，单 IP 上限 15 秒...\n", len(results))
+	for i := range results {
+		speed, bytes, err := speedViaIP(results[i].IP, speedPerIPLimit)
+		results[i].SpeedMBs = speed
+		results[i].SpeedBytes = bytes
+		if err != nil {
+			fmt.Printf("  [%d/%d] %-39s 测速失败: %v\n", i+1, len(results), results[i].IP, err)
+			continue
+		}
+		fmt.Printf("  [%d/%d] %-39s 下载 %.2f MB，速度 %.2f MB/s\n",
+			i+1, len(results), results[i].IP, float64(bytes)/1e6, speed)
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].SpeedMBs != results[j].SpeedMBs {
+			return results[i].SpeedMBs > results[j].SpeedMBs
+		}
+		if results[i].LatencyMs != results[j].LatencyMs {
+			return results[i].LatencyMs < results[j].LatencyMs
+		}
+		return results[i].IP < results[j].IP
+	})
+
+	printRanking(results)
+	paths, err := writeOutputs(*outDir, results)
+	if err != nil {
+		return err
+	}
+	fmt.Println()
+	fmt.Println("已生成以下文件：")
+	for _, p := range paths {
+		fmt.Printf("  %s\n", p)
+	}
+	return nil
+}
+
+func shouldPause() bool {
+	if len(os.Args) != 1 {
+		return false
+	}
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func collectIPs(sample int, withIPv6 bool) ([]string, error) {
+	fmt.Println("正在获取 Cloudflare 官方 IP 段...")
+	v4, err := getCIDRs(4)
+	if err != nil {
+		return nil, fmt.Errorf("获取 IPv4 段失败: %w", err)
+	}
+	fmt.Printf("IPv4 段：%d 个\n", len(v4))
+	cidrs := append([]string(nil), v4...)
+
+	if withIPv6 {
+		v6, err := getCIDRs(6)
+		if err != nil {
+			fmt.Printf("警告：获取 IPv6 段失败，将只测试 IPv4：%v\n", err)
+		} else {
+			fmt.Printf("IPv6 段：%d 个\n", len(v6))
+			cidrs = append(cidrs, v6...)
+		}
+	}
+
+	seen := make(map[string]bool)
+	var ips []string
+	for _, cidr := range cidrs {
+		for _, ip := range samplePrefix(cidr, sample) {
+			if !seen[ip] {
+				seen[ip] = true
+				ips = append(ips, ip)
+			}
+		}
+	}
+	fmt.Printf("全样本：每 /24 段取样 %d 个代表 IP，共得到 %d 个待测 IP（覆盖全部 /24 段）\n", sample, len(ips))
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("没有采样到任何 IP")
+	}
+	return ips, nil
+}
+
+func getCIDRs(version int) ([]string, error) {
+	primary := "https://www.cloudflare.com/ips-v4"
+	if version == 6 {
+		primary = "https://www.cloudflare.com/ips-v6"
+	}
+	text, err := fetchText(primary)
+	if err == nil {
+		if cidrs := parseCIDRLines(text); len(cidrs) > 0 {
+			return cidrs, nil
+		}
+		err = fmt.Errorf("返回内容为空或格式不正确")
+	}
+	fmt.Printf("官方列表 %s 获取失败（%v），改用 JSON 备用接口...\n", primary, err)
+
+	cidrs, ferr := fetchFallbackCIDRs(version)
+	if ferr != nil {
+		return nil, fmt.Errorf("主接口失败：%v；JSON 备用接口失败：%v", err, ferr)
+	}
+	if len(cidrs) == 0 {
+		return nil, fmt.Errorf("JSON 备用接口未返回 IPv%d 段", version)
+	}
+	return cidrs, nil
+}
+
+func fetchText(rawURL string) (string, error) {
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "cf-opt-ip/1.0")
+	resp, err := httpFetchClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func parseCIDRLines(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if _, err := netip.ParsePrefix(line); err != nil {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+type cfIPsResponse struct {
+	Result struct {
+		IPv4CIDRs []string `json:"ipv4_cidrs"`
+		IPv6CIDRs []string `json:"ipv6_cidrs"`
+	} `json:"result"`
+}
+
+func fetchFallbackCIDRs(version int) ([]string, error) {
+	text, err := fetchText("https://api.cloudflare.com/client/v4/ips")
+	if err != nil {
+		return nil, err
+	}
+	var resp cfIPsResponse
+	if err := json.Unmarshal([]byte(text), &resp); err != nil {
+		return nil, err
+	}
+	if version == 4 {
+		return resp.Result.IPv4CIDRs, nil
+	}
+	return resp.Result.IPv6CIDRs, nil
+}
+
+// samplePrefix 全样本取样：IPv4 段先拆成 /24 子段，每个 /24 段内均匀取 k 个
+// 代表 IP（k=1 时取 .128，避开网络地址 .0 和广播地址 .255）；前缀大于等于
+// /24 的段或 IPv6 段沿用旧逻辑，在整个段内均匀取 k 个。这样 15 个官方 IPv4
+// 段共覆盖 5956 个 /24 段，而不是每段只抽几个点。
+func samplePrefix(cidr string, k int) []string {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return nil
+	}
+	p = p.Masked()
+	addr := p.Addr()
+	if addr.Is4() && p.Bits() < 24 {
+		return samplePer24(p, k)
+	}
+	return sampleEven(p, k)
+}
+
+// samplePer24 把一个 IPv4 CIDR 拆成 /24 子段，每段取 k 个代表 IP。
+func samplePer24(p netip.Prefix, k int) []string {
+	base := p.Addr().As4()
+	// /24 子段个数 = 2^(24 - prefixBits)
+	nSubnets := 1 << (24 - p.Bits())
+	var out []string
+	for s := 0; s < nSubnets; s++ {
+		// 子段第三个字节 = 基址第三字节 + s（跨过 255 时进位到第二字节，由整数加法处理）
+		subBase := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+		subBase += uint32(s) << 8
+		for i := 0; i < k; i++ {
+			// 在 256 个地址内均匀取点，避开 .0 和 .255
+			offset := (2*i + 1) * 256 / (2 * k)
+			if offset == 0 {
+				offset = 1
+			}
+			if offset >= 255 {
+				offset = 254
+			}
+			ip := netip.AddrFrom4([4]byte{byte(subBase >> 24), byte(subBase >> 16), byte(subBase >> 8), byte(offset)})
+			out = append(out, ip.String())
+		}
+	}
+	return out
+}
+
+// sampleEven 在整个 CIDR 内均匀取最多 k 个地址（用于 /24 及更小的段、IPv6）。
+func sampleEven(p netip.Prefix, k int) []string {
+	addr := p.Addr()
+	byteLen := 4
+	if addr.Is6() {
+		byteLen = 16
+	}
+	hostBits := addr.BitLen() - p.Bits()
+	base := new(big.Int).SetBytes(addr.AsSlice())
+	count := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+
+	kk := k
+	if hostBits < 63 {
+		if count.Cmp(big.NewInt(int64(k))) < 0 {
+			kk = int(count.Int64())
+		}
+	}
+	if kk <= 0 {
+		return nil
+	}
+
+	out := make([]string, 0, kk)
+	for i := 0; i < kk; i++ {
+		numerator := big.NewInt(int64(2*i + 1))
+		denominator := big.NewInt(int64(2 * kk))
+		offset := new(big.Int).Mul(numerator, count)
+		offset.Div(offset, denominator)
+		ipInt := new(big.Int).Add(base, offset)
+
+		b := ipInt.Bytes()
+		buf := make([]byte, byteLen)
+		copy(buf[byteLen-len(b):], b)
+		var a netip.Addr
+		if byteLen == 4 {
+			a = netip.AddrFrom4([4]byte(buf))
+		} else {
+			a = netip.AddrFrom16([16]byte(buf))
+		}
+		out = append(out, a.String())
+	}
+	return out
+}
+
+func probeAll(ips []string, tcpTimeout time.Duration) []probeResult {
+	jobs := make(chan string)
+	results := make(chan probeResult, len(ips))
+	var wg sync.WaitGroup
+	var processed atomic.Int64
+
+	workers := latencyConcurrency
+	if workers > len(ips) {
+		workers = len(ips)
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ip := range jobs {
+				if r, ok := probeIP(ip, tcpTimeout); ok {
+					results <- r
+				}
+				n := processed.Add(1)
+				if n == int64(len(ips)) || n%100 == 0 {
+					fmt.Printf("  延迟测试进度：%d/%d\n", n, len(ips))
+				}
+			}
+		}()
+	}
+	for _, ip := range ips {
+		jobs <- ip
+	}
+	close(jobs)
+	wg.Wait()
+	close(results)
+
+	out := make([]probeResult, 0, len(ips))
+	for r := range results {
+		out = append(out, r)
+	}
+	return out
+}
+
+func probeIP(ip string, tcpTimeout time.Duration) (probeResult, bool) {
+	r := probeResult{IP: ip}
+
+	tcpStart := time.Now()
+	conn, tcpErr := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), tcpTimeout)
+	tcpMs := float64(time.Since(tcpStart).Microseconds()) / 1000.0
+	tcpOK := tcpErr == nil
+	if tcpOK {
+		_ = conn.Close()
+	}
+
+	colo, loc, traceDur, traceErr := traceViaIP(ip, traceHTTPTimeout)
+	traceOK := traceErr == nil
+	if !tcpOK && !traceOK {
+		return r, false
+	}
+
+	r.Colo = colo
+	r.Loc = loc
+	if tcpOK {
+		r.LatencyMs = tcpMs
+	} else {
+		r.LatencyMs = float64(traceDur.Microseconds()) / 1000.0
+	}
+	return r, true
+}
+
+func traceViaIP(ip string, timeout time.Duration) (string, string, time.Duration, error) {
+	client := newIPClient(ip, timeout)
+	req, err := http.NewRequest("GET", traceURL, nil)
+	if err != nil {
+		return "", "", 0, err
+	}
+	req.Header.Set("User-Agent", "cf-opt-ip/1.0")
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", time.Since(start), err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	elapsed := time.Since(start)
+	if err != nil {
+		return "", "", elapsed, err
+	}
+
+	colo, loc := "", ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "colo=") {
+			colo = strings.TrimSpace(strings.TrimPrefix(line, "colo="))
+		}
+		if strings.HasPrefix(line, "loc=") {
+			loc = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
+		}
+	}
+	if colo == "" {
+		return "", "", elapsed, fmt.Errorf("trace 未返回 colo")
+	}
+	return colo, loc, elapsed, nil
+}
+
+func newIPClient(ip string, timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: timeout}
+	transport := &http.Transport{
+		Proxy: nil, // 明确不使用环境变量里的代理，保证直连目标 IP
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+		},
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         traceHost,
+		},
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}
+}
+
+func speedViaIP(ip string, limit time.Duration) (float64, int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+		},
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         traceHost,
+		},
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+	}
+	client := &http.Client{Transport: transport}
+
+	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	req.Header.Set("User-Agent", "cf-opt-ip/1.0")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+
+	counter := &countingWriter{}
+	_, copyErr := io.Copy(counter, resp.Body)
+	elapsed := time.Since(start).Seconds()
+	bytes := counter.n
+
+	if bytes == 0 {
+		if copyErr != nil {
+			return 0, 0, copyErr
+		}
+		return 0, 0, fmt.Errorf("下载到 0 字节")
+	}
+	if elapsed <= 0 {
+		elapsed = 0.001
+	}
+	// 即使因为 15 秒上限被截断，也按已下载字节数计算速度。
+	return float64(bytes) / 1e6 / elapsed, bytes, nil
+}
+
+func parseRegionFilter(raw string) regionFilter {
+	rf := regionFilter{codes: make(map[string]bool)}
+	if strings.TrimSpace(raw) == "" {
+		return rf
+	}
+	rf.enabled = true
+	replacer := strings.NewReplacer(",", " ", "，", " ", "、", " ", ";", " ", "；", " ")
+	for _, tok := range strings.Fields(replacer.Replace(raw)) {
+		key := strings.ToUpper(strings.TrimSpace(tok))
+		// 全部/全球 = 不筛选
+		if key == "全部" || key == "全球" || key == "ALL" || key == "GLOBAL" {
+			return regionFilter{codes: make(map[string]bool)}
+		}
+		if codes, ok := regionAliases[key]; ok {
+			for _, c := range codes {
+				rf.codes[c] = true
+			}
+			// 一个名字对应多个机场代码的就是地区组，记下来用于显示
+			if len(codes) > 1 && rf.label == "" {
+				rf.label = tok
+			}
+			continue
+		}
+		if isColoCode(key) {
+			rf.codes[key] = true
+			continue
+		}
+		fmt.Printf("警告：无法识别地区 %q，已忽略\n", tok)
+	}
+	return rf
+}
+
+func isColoCode(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for _, r := range s {
+		if r < 'A' || r > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func filterByRegion(results []probeResult, rf regionFilter) []probeResult {
+	out := make([]probeResult, 0, len(results))
+	for _, r := range results {
+		if rf.codes[strings.ToUpper(r.Colo)] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func printRegionSummary(results []probeResult) {
+	type stat struct {
+		count int
+		min   float64
+	}
+	stats := make(map[string]*stat)
+	for _, r := range results {
+		key := r.Colo
+		if key == "" {
+			key = "未知"
+		}
+		s := stats[key]
+		if s == nil {
+			s = &stat{min: r.LatencyMs}
+			stats[key] = s
+		}
+		s.count++
+		if r.LatencyMs < s.min {
+			s.min = r.LatencyMs
+		}
+	}
+
+	keys := make([]string, 0, len(stats))
+	for k := range stats {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if stats[keys[i]].count != stats[keys[j]].count {
+			return stats[keys[i]].count > stats[keys[j]].count
+		}
+		return keys[i] < keys[j]
+	})
+
+	fmt.Println()
+	fmt.Println("分地区汇总（--region 全部，保留全部地区）：")
+	fmt.Printf("%-8s %-14s %6s %14s\n", "colo", "地区", "数量", "最低延迟(ms)")
+	for _, k := range keys {
+		name := coloNames[k]
+		if name == "" {
+			if k == "未知" {
+				name = "未知"
+			} else {
+				name = "-"
+			}
+		}
+		fmt.Printf("%-8s %-14s %6d %14.1f\n", k, name, stats[k].count, stats[k].min)
+	}
+	fmt.Println()
+}
+
+func regionLabel(colo string) string {
+	if colo == "" {
+		return "未知"
+	}
+	if name := coloNames[colo]; name != "" {
+		return fmt.Sprintf("%s(%s)", colo, name)
+	}
+	return colo
+}
+
+func printRanking(results []probeResult) {
+	fmt.Println()
+	fmt.Println("测速排名（按速度从高到低，速度相同则延迟低者优先）：")
+	fmt.Printf("%-4s %-39s %-18s %12s %12s\n", "排名", "IP", "地区/colo", "延迟(ms)", "速度(MB/s)")
+	fmt.Println(strings.Repeat("-", 92))
+	for i, r := range results {
+		fmt.Printf("%-4d %-39s %-18s %12.1f %12.2f\n", i+1, r.IP, regionLabel(r.Colo), r.LatencyMs, r.SpeedMBs)
+	}
+}
+
+func writeOutputs(outDir string, results []probeResult) ([]string, error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建输出目录失败: %w", err)
+	}
+
+	csvPath := filepath.Join(outDir, "result.csv")
+	f, err := os.Create(csvPath)
+	if err != nil {
+		return nil, fmt.Errorf("创建 result.csv 失败: %w", err)
+	}
+	w := csv.NewWriter(f)
+	if err := w.Write([]string{"ip", "colo", "latency_ms", "speed_mbps"}); err != nil {
+		f.Close()
+		return nil, err
+	}
+	for _, r := range results {
+		record := []string{
+			r.IP,
+			r.Colo,
+			fmt.Sprintf("%.1f", r.LatencyMs),
+			fmt.Sprintf("%.3f", r.SpeedMBs),
+		}
+		if err := w.Write(record); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+
+	bestPath := filepath.Join(outDir, "best.txt")
+	bf, err := os.Create(bestPath)
+	if err != nil {
+		return nil, fmt.Errorf("创建 best.txt 失败: %w", err)
+	}
+	for i := 0; i < 3 && i < len(results); i++ {
+		r := results[i]
+		if _, err := fmt.Fprintf(bf, "%d. %s | %s | 延迟 %.1f ms | 速度 %.2f MB/s\n",
+			i+1, r.IP, regionLabel(r.Colo), r.LatencyMs, r.SpeedMBs); err != nil {
+			bf.Close()
+			return nil, err
+		}
+	}
+	if err := bf.Close(); err != nil {
+		return nil, err
+	}
+
+	paths := make([]string, 0, 2)
+	for _, p := range []string{csvPath, bestPath} {
+		if abs, err := filepath.Abs(p); err == nil {
+			paths = append(paths, abs)
+		} else {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
