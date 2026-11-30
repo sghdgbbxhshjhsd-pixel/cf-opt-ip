@@ -144,10 +144,10 @@ func main() {
 }
 
 func run() error {
-	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔")
+	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔；--quick 模式默认不筛选地区，除非你明确传 --region")
 	top := flag.Int("top", 10, "测速的 IP 数量（按延迟取前 N 个）")
 	sample := flag.Int("sample", 1, "每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
-	quick := flag.Bool("quick", false, "快速模式：每 CIDR 均匀取样 8 个 IP（共约 120 个），适合 iSH 等慢速环境；和 --sample 互斥")
+	quick := flag.Bool("quick", false, "快速模式：每 CIDR 均匀取样 8 个 IP（共约 120 个），适合 iSH 等慢速环境；默认不筛选地区；和 --sample 互斥")
 	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）")
 	outDir := flag.String("out", ".", "输出目录（result.csv 和 best.txt）")
 	ipv6 := flag.Bool("ipv6", false, "同时测试 Cloudflare IPv6 段")
@@ -159,7 +159,8 @@ func run() error {
 		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe [--region 亚太] [--top 10] [--sample 1] [--timeout 2] [--out .] [--ipv6]")
 		fmt.Fprintln(out, "  默认流程：全样本（每个 /24 段取 1 个代表 IP，共约 5956 个）先测延迟选可用 IP，")
 		fmt.Fprintln(out, "  再筛亚太地区，按延迟排序取前 10 个测速，跑完约几分钟。")
-		fmt.Fprintln(out, "  加 --quick 改成快速模式：每 CIDR 均匀取 8 个 IP，共约 120 个，适合 iSH。")
+		fmt.Fprintln(out, "  加 --quick 改成快速模式：每 CIDR 均匀取 8 个 IP，共约 120 个，适合 iSH；")
+		fmt.Fprintln(out, "  快速模式默认不筛选地区（除非你自己传 --region）。")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "不传任何参数时使用全部默认值，可直接双击运行。")
 		fmt.Fprintln(out, "")
@@ -167,6 +168,15 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	// 快速模式默认不筛选地区：用户没明确传 --region 时，--quick 把地区改成全部。
+	regionSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "region" {
+			regionSet = true
+		}
+	})
+	*regionRaw = effectiveRegion(*regionRaw, *quick, regionSet)
 
 	if *sample < 1 {
 		*sample = 1
@@ -665,6 +675,15 @@ func speedViaIP(ip string, limit time.Duration) (float64, int64, error) {
 	}
 	// 即使因为 15 秒上限被截断，也按已下载字节数计算速度。
 	return float64(bytes) / 1e6 / elapsed, bytes, nil
+}
+
+// effectiveRegion 决定最终用的地区：快速模式默认不筛选地区（= 全部），
+// 除非用户明确传了 --region；全样本模式默认按传入的值（默认亚太）。
+func effectiveRegion(raw string, quick bool, regionSet bool) string {
+	if quick && !regionSet {
+		return "全部"
+	}
+	return raw
 }
 
 func parseRegionFilter(raw string) regionFilter {

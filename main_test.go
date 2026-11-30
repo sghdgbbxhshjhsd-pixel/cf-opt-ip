@@ -67,6 +67,24 @@ func TestSampleEvenQuick(t *testing.T) {
 	}
 }
 
+func TestEffectiveRegion(t *testing.T) {
+	// 快速模式 + 没传 --region = 不筛选
+	if got := effectiveRegion("亚太", true, false); got != "全部" {
+		t.Fatalf("quick without --region = %q, want 全部", got)
+	}
+	// 快速模式 + 明确传了 --region = 按用户的意思
+	if got := effectiveRegion("亚太", true, true); got != "亚太" {
+		t.Fatalf("quick with --region = %q, want 亚太", got)
+	}
+	if got := effectiveRegion("HKG", true, true); got != "HKG" {
+		t.Fatalf("quick with --region HKG = %q, want HKG", got)
+	}
+	// 全样本模式不受影响
+	if got := effectiveRegion("亚太", false, false); got != "亚太" {
+		t.Fatalf("full sample = %q, want 亚太", got)
+	}
+}
+
 func mustPrefix(t *testing.T, s string) netip.Prefix {
 	t.Helper()
 	p, err := netip.ParsePrefix(s)

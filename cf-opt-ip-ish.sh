@@ -5,11 +5,12 @@
 #   apk add curl
 #   sh cf-opt-ip-ish.sh
 # 默认快速模式：每 CIDR 均匀取 8 个 IP（共约 120 个），先测延迟选可用 IP，
-# 再筛亚太热门地区（香港、日本、新加坡、韩国），按延迟排序取前 10 个测速。
-# 想跑全样本（每 /24 段取 1 个代表 IP，约 5956 个）就加 --full，慢很多。
+# 不筛选地区（你手机 5G 落点经常不在亚太，筛亚太会筛空），按延迟排序取前 10 个测速。
+# 想筛地区就自己加 --region，如 --region 亚太。
+# 想跑全样本（每 /24 段取 1 个代表 IP，约 5956 个）就加 --full，慢很多；全样本默认筛亚太。
 #
 # 参数：
-#   --region 亚太    地区筛选，默认 亚太；--region 全部 不筛选；也支持 HKG、香港 等
+#   --region 亚太    地区筛选；快速模式默认不筛选（= 全部），全样本默认 亚太；也支持 HKG、香港 等
 #   --top 5          测速的 IP 数量（默认 10）
 #   --conc 20        延迟测试并发数（默认 20，iSH 模拟器慢，别调太高）
 #   --full           全样本模式：每 /24 段取 1 个代表 IP（约 5956 个），跑得久
@@ -19,14 +20,15 @@
 #   CODES_OVERRIDE    逗号分隔的机场码，覆盖地区筛选
 
 REGION="亚太"
+REGION_SET=0
 TOP=10
 CONC=20
 FULL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --region) REGION="$2"; shift 2 ;;
-    --region=*) REGION="${1#--region=}"; shift ;;
+    --region) REGION="$2"; REGION_SET=1; shift 2 ;;
+    --region=*) REGION="${1#--region=}"; REGION_SET=1; shift ;;
     --top) TOP="$2"; shift 2 ;;
     --top=*) TOP="${1#--top=}"; shift ;;
     --conc) CONC="$2"; shift 2 ;;
@@ -41,6 +43,11 @@ command -v curl >/dev/null 2>&1 || { echo "错误：找不到 curl，先在 iSH 
 for cmd in awk sort grep cut head tail mktemp; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "错误：找不到 $cmd"; exit 1; }
 done
+
+# 快速模式默认不筛选地区（= 全部）；全样本默认筛亚太。用户明确传了 --region 的以用户为准。
+if [ "$FULL" -eq 0 ] && [ "$REGION_SET" -eq 0 ]; then
+  REGION="全部"
+fi
 
 # ---- 地区映射：名字 -> 机场码（空格分隔）----
 case "$REGION" in

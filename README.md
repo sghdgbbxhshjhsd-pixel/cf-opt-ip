@@ -4,7 +4,7 @@
 
 ## 下载
 
-在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.1.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.1.0)：
+在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.2.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.2.0)：
 
 | 文件 | 用在哪 | 怎么用 |
 |---|---|---|
@@ -54,7 +54,7 @@
 | `--region` | 亚太 | 地区筛选：地区组（`亚太`、`欧洲`、`北美`）、机场代码（`HKG,SIN`）、中文名（`香港`），`--region 全部` 不筛选 |
 | `--top` | 10 | 测速的 IP 数量（按延迟取前 N 个） |
 | `--sample` | 1 | 每个 /24 段取样的代表 IP 数；改成 2 就是每个 /24 取 2 个（约 11912 个 IP），跑得更久 |
-| `--quick` | 关闭 | 快速模式：每 CIDR 均匀取样 8 个 IP（共约 120 个），适合 iSH 等慢速环境 |
+| `--quick` | 关闭 | 快速模式：每 CIDR 均匀取样 8 个 IP（共约 120 个），适合 iSH 等慢速环境；默认不筛选地区 |
 | `--timeout` | 2 | TCP 连接超时（秒） |
 | `--out` | 当前目录 | 输出目录（`result.csv` 和 `best.txt`） |
 | `--ipv6` | 关闭 | 同时测试 Cloudflare IPv6 段 |
@@ -111,20 +111,20 @@
      unzip main
      ```
      没装 unzip 的话先装：`apk add unzip`。
-4. 跑脚本版（推荐，纯 shell + curl，不需要任何二进制文件），**默认是快速模式**：每 CIDR 均匀取 8 个 IP（共约 120 个），几分钟能跑完：
+4. 跑脚本版（推荐，纯 shell + curl，不需要任何二进制文件），**默认是快速模式**：每 CIDR 均匀取 8 个 IP（共约 120 个），**不筛选地区**，几分钟能跑完：
    ```
    sh cf-opt-ip-ish.sh
    ```
-   想跑全样本（每 /24 段取 1 个代表 IP，约 5956 个）就加 `--full`，慢很多：
+   想筛地区就自己加 `--region`，如 `--region 亚太`、`--region HKG`。想跑全样本（每 /24 段取 1 个代表 IP，约 5956 个，默认筛亚太）就加 `--full`，慢很多：
    ```
    sh cf-opt-ip-ish.sh --full
    ```
-   或者跑二进制版（快速模式加 `--quick`，不加就是全样本）：
+   或者跑二进制版（快速模式加 `--quick`，默认不筛选地区；不加就是全样本，默认筛亚太）：
    ```
    chmod +x cf-opt-ip-ish-386
    ./cf-opt-ip-ish-386 --quick
    ```
-   两个都是默认流程：先测延迟选可用 IP，再筛亚太热门地区，按延迟排序取前 10 个测速。
+   两个都是默认流程：先测延迟选可用 IP，再按延迟排序取前 10 个测速。
 
 ### iSH 常用参数
 
