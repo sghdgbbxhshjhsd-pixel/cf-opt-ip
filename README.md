@@ -79,12 +79,25 @@
    ```
    apk add curl
    ```
-3. 下载文件（以本仓库 Releases / 文件链接为准，或直接用 git）：
-   ```
-   git clone https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip.git
-   cd cf-opt-ip
-   ```
-   没装 git 的话：`apk add git`，或者直接 `curl -LO <文件链接>` 下载 `cf-opt-ip-ish.sh`。
+3. 下载文件（二选一）：
+   - 用 git 拉整个仓库：
+     ```
+     git clone https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip.git
+     cd cf-opt-ip
+     ```
+     没装 git 的话先装：`apk add git`。如果 `git clone` 拉不起来（iSH 里常见），就用下面 curl 直链下载，不用 git 也行。
+   - 不用 git，直接用 curl 下单个文件：
+     ```
+     curl -LO https://raw.githubusercontent.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/main/cf-opt-ip-ish.sh
+     curl -LO https://raw.githubusercontent.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/main/cf-opt-ip-ish-386
+     chmod +x cf-opt-ip-ish-386
+     ```
+   - 或者下整个仓库的 zip 包：
+     ```
+     curl -LO https://codeload.github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/zip/refs/heads/main
+     unzip main
+     ```
+     没装 unzip 的话先装：`apk add unzip`。
 4. 跑脚本版（推荐，纯 shell + curl，不需要任何二进制文件）：
    ```
    sh cf-opt-ip-ish.sh
