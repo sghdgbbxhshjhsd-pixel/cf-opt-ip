@@ -4,3 +4,6 @@ best.txt
 run-linux.log
 cf-opt-ip-linux
 cf-opt-ip-linux-static
+# 临时 dev 构建
+*-dev
+*-dev.exe
