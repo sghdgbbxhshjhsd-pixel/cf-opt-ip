@@ -42,13 +42,18 @@ func TestSamplePrefix(t *testing.T) {
 	}
 }
 
-func TestSampleEvenQuick(t *testing.T) {
-	// 快速模式：每 CIDR 均匀取 8 个，/22 应得 8 个，均匀分布且避开 .0/.255
-	ips := sampleEven(mustPrefix(t, "103.21.244.0/22"), 8)
+func TestSampleRandomQuick(t *testing.T) {
+	// 快速模式：每 CIDR 随机取 8 个，/22（只有 4 个 /24）应得 8 个不同 IP（2 个主机 × 4 段）
+	ips := sampleRandom(mustPrefix(t, "103.21.244.0/22"), 8)
 	if len(ips) != 8 {
 		t.Fatalf("want 8 ips, got %d: %v", len(ips), ips)
 	}
+	seen := map[string]bool{}
 	for _, ip := range ips {
+		if seen[ip] {
+			t.Fatalf("duplicate ip: %s", ip)
+		}
+		seen[ip] = true
 		if !strings.HasPrefix(ip, "103.21.24") {
 			t.Fatalf("ip %s not in 103.21.244.0/22", ip)
 		}
@@ -56,11 +61,31 @@ func TestSampleEvenQuick(t *testing.T) {
 			t.Fatalf("sample should not be network/broadcast address: %s", ip)
 		}
 	}
-	// 15 个官方段每段 8 个，快速模式总数应为 120
+	// 两次取样在大段上几乎必然不同（结果不可复现）
+	set := func(ips []string) map[string]bool {
+		m := map[string]bool{}
+		for _, ip := range ips {
+			m[ip] = true
+		}
+		return m
+	}
+	a := set(sampleRandom(mustPrefix(t, "104.16.0.0/13"), 8))
+	b := set(sampleRandom(mustPrefix(t, "104.16.0.0/13"), 8))
+	same := true
+	for ip := range a {
+		if !b[ip] {
+			same = false
+			break
+		}
+	}
+	if same {
+		t.Fatalf("two random samples on /13 are identical, expected them to differ: %v", a)
+	}
+	// 15 个官方段每段 8 个，快速模式总数仍为 120
 	cidrs := []string{"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"}
 	total := 0
 	for _, c := range cidrs {
-		total += len(sampleEven(mustPrefix(t, c), 8))
+		total += len(sampleRandom(mustPrefix(t, c), 8))
 	}
 	if total != 120 {
 		t.Fatalf("quick mode total = %d, want 120", total)
@@ -177,5 +202,20 @@ func TestRegionLabel(t *testing.T) {
 	}
 	if got := regionLabel(""); got != "未知" {
 		t.Fatalf("regionLabel empty = %q", got)
+	}
+}
+
+func TestSNIStatusPass(t *testing.T) {
+	// WS 节点对 GET / 回 400 就是通了；200/301/302 也算通。
+	for _, code := range []int{200, 301, 302, 400} {
+		if !sniStatusPass(code) {
+			t.Fatalf("sniStatusPass(%d) = false, want true", code)
+		}
+	}
+	// 0（没拿到响应）、403（边缘节点不带该域名）、404/5xx/526 都不算通。
+	for _, code := range []int{0, 403, 404, 500, 502, 503, 526} {
+		if sniStatusPass(code) {
+			t.Fatalf("sniStatusPass(%d) = true, want false", code)
+		}
 	}
 }
