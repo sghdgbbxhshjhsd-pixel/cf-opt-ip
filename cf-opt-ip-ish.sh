@@ -14,17 +14,20 @@
 #   --top 5          测速的 IP 数量（默认 10）
 #   --conc 20        延迟测试并发数（默认 20，iSH 模拟器慢，别调太高）
 #   --full           全样本模式：每 /24 段取 1 个代表 IP（约 5956 个），跑得久
-#   --domain 域名    SNI 验证：只保留对这个域名能通的 IP（见下面说明）。不传则不验证。
+#   --domain 域名    SNI 验证域名（默认 rncdn.10jqka.de5.net）：只保留对这个域名能通的 IP（见下面说明）。传自定义域名则验证那个；传空则不验证。
 #
 # --domain 是干什么的：
 #   2026-12-01 的教训：优选 IP 162.159.48.128 测速很快，但从用户网络连
 #   rncdn.10jqka.de5.net 时不通——那个边缘节点不带这个域名的配置。
 #   工具原来只测延迟和速度，不验证域名，所以筛出来的“最快 IP”可能根本不能用。
-#   加 --domain 后，工具在测速前会对每个候选 IP 做一次 SNI 握手：
+#   默认域名是 rncdn.10jqka.de5.net（不传 --domain 就验证它）；
+#   想验证别的域名就传 --domain 自定义域名；想跳过验证就传 --domain ""。
+#   工具在测速前会对每个候选 IP 做一次 SNI 握手：
 #   curl --resolve "域名:443:IP" https://域名/ ，只保留返回 200/301/302/400 的 IP
 #   （WS 节点对 GET / 回 400 就是通了；403、超时、握手失败的直接丢弃）。
 #   只在你自己的网络上跑出来的结果才算数，换网要重跑。
-#   用法：sh cf-opt-ip-ish.sh --domain rncdn.10jqka.de5.net
+#   用法：sh cf-opt-ip-ish.sh （默认域名）
+#        sh cf-opt-ip-ish.sh --domain example.com （自定义域名）
 #
 # 环境变量（一般不用管）：
 #   LIMIT_IPS=40     只测前 N 个 IP（用来快速验证脚本能不能跑）
@@ -35,7 +38,7 @@ REGION_SET=0
 TOP=10
 CONC=20
 FULL=0
-DOMAIN=""
+DOMAIN="rncdn.10jqka.de5.net"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -209,7 +212,7 @@ else
   awk '{ c[$2]++; if (min[$2] == "" || $1 < min[$2]) min[$2] = $1 } END { for (k in c) printf "  %-6s %5d 个  最低延迟 %.1f ms\n", (k == "" ? "未知" : k), c[k], min[k] }' "$TMP/filtered.txt" | sort -k2 -nr
 fi
 
-# ---- 第 2.5 步：验证域名 SNI（只在传了 --domain 时跑）----
+# ---- 第 2.5 步：验证域名 SNI（默认对 rncdn.10jqka.de5.net；传 --domain "" 则跳过）----
 # 按延迟从低到高逐个验证，直到凑够 TOP 个能通的；最多验 100 个候选，
 # 避免在全是坏 IP 的网络上无限跑下去。能通 = 握手成功且 HTTP 状态是
 # 200/301/302/400（WS 节点对 GET / 回 400 就是通了）；000（连不上/握手失败）、
