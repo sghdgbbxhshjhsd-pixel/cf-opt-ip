@@ -150,7 +150,9 @@ func run() error {
 	top := flag.Int("top", 10, "测速的 IP 数量（按延迟取前 N 个）")
 	sample := flag.Int("sample", 1, "每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
 	sampleMode := flag.String("sample-mode", "random", "全样本取样模式：random（每 /24 随机取代表 IP，每次运行都不同，和 iSH 脚本一致；默认）或 fixed（固定均匀取点，每次运行结果相同，可复现）；只影响全样本模式，--quick 始终随机")
-	quick := flag.Bool("quick", false, "快速模式：每 CIDR 随机取样 8 个 IP（共约 120 个，每次运行都不同，结果不可复现），适合 iSH 等慢速环境；默认不筛选地区；和 --sample 互斥")
+	// --quick 保留兼容：现在默认就是快速模式，加不加都一样；和 --full 同时传时以 --full 为准。
+	flag.Bool("quick", false, "快速模式：每 CIDR 随机取样 8 个 IP（共约 120 个，每次运行都不同，结果不可复现），适合 iSH 等慢速环境；默认不筛选地区；和 --sample 互斥（现在默认就是快速模式，加不加 --quick 一样）")
+	full := flag.Bool("full", false, "全样本模式：每 /24 段取 1 个代表 IP（约 5956 个），默认筛亚太；不加 --full 时默认是快速模式（每 CIDR 随机取 8 个 IP，约 120 个，和 iSH 脚本一致）；--full 和 --quick 同时传时以 --full 为准")
 	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）")
 	outDir := flag.String("out", ".", "输出目录（result.csv 和 best.txt）")
 	ipv6 := flag.Bool("ipv6", false, "同时测试 Cloudflare IPv6 段")
@@ -161,12 +163,12 @@ func run() error {
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "用法:")
 		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe [--region 亚太] [--top 10] [--sample 1] [--timeout 2] [--out .] [--ipv6] [--domain 域名]")
-		fmt.Fprintln(out, "  默认流程：全样本（每个 /24 段取 1 个代表 IP，共约 5956 个）先测延迟选可用 IP，")
-		fmt.Fprintln(out, "  再筛亚太地区，按延迟排序取前 10 个测速，跑完约几分钟。")
-		fmt.Fprintln(out, "  加 --quick 改成快速模式：每 CIDR 随机取 8 个 IP，共约 120 个，适合 iSH；")
+		fmt.Fprintln(out, "  默认流程（和 iSH 脚本一致）：快速模式，每 CIDR 随机取 8 个 IP，共约 120 个，")
+		fmt.Fprintln(out, "  先测延迟选可用 IP，再按延迟排序取前 10 个测速，几分钟跑完；")
 		fmt.Fprintln(out, "  每次运行取样都不同，结果不可复现；快速模式默认不筛选地区（除非你自己传 --region）。")
+		fmt.Fprintln(out, "  加 --full 改成全样本模式：每个 /24 段取 1 个代表 IP，共约 5956 个，默认筛亚太，跑得更久；")
 		fmt.Fprintln(out, "  全样本默认随机取样（--sample-mode random）：每个 /24 随机取一个代表 IP，")
-		fmt.Fprintln(out, "  每次运行都不同（和 iSH 脚本一致）；想固定下来可复现就加 --sample-mode fixed。")
+		fmt.Fprintln(out, "  每次运行都不同；想固定下来可复现就加 --sample-mode fixed。")
 		fmt.Fprintln(out, "  默认对 rncdn.10jqka.de5.net 验证 SNI：只保留对该域名能通的 IP，")
 		fmt.Fprintln(out, "  避免筛出测速很快、但你的域名在它上面不通的 IP（2026-12-01 教训：")
 		fmt.Fprintln(out, "  162.159.48.128 对 rncdn.10jqka.de5.net 就不通）。")
@@ -179,14 +181,17 @@ func run() error {
 	}
 	flag.Parse()
 
-	// 快速模式默认不筛选地区：用户没明确传 --region 时，--quick 把地区改成全部。
+	// 默认就是快速模式（和 iSH 脚本一致），只有明确传 --full 才跑全样本；--quick 保留兼容。
+	isQuick := !*full
+
+	// 快速模式默认不筛选地区：用户没明确传 --region 时，快速模式把地区改成全部。
 	regionSet := false
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "region" {
 			regionSet = true
 		}
 	})
-	*regionRaw = effectiveRegion(*regionRaw, *quick, regionSet)
+	*regionRaw = effectiveRegion(*regionRaw, isQuick, regionSet)
 
 	if *sampleMode != "random" && *sampleMode != "fixed" {
 		return fmt.Errorf("--sample-mode 只能是 random 或 fixed，当前值：%q", *sampleMode)
@@ -218,11 +223,15 @@ func run() error {
 	}
 
 	fmt.Println("=== Cloudflare IP 优选工具 ===")
-	fmt.Printf("参数: sample=%d  top=%d  timeout=%ds  ipv6=%v  region=%s  out=%s  sample-mode=%s\n",
-		*sample, *top, *timeoutSec, *ipv6, regionText, *outDir, *sampleMode)
+	modeText := "快速"
+	if !isQuick {
+		modeText = "全样本"
+	}
+	fmt.Printf("参数: mode=%s sample=%d  top=%d  timeout=%ds  ipv6=%v  region=%s  out=%s  sample-mode=%s\n",
+		modeText, *sample, *top, *timeoutSec, *ipv6, regionText, *outDir, *sampleMode)
 	fmt.Println()
 
-	ips, err := collectIPs(*sample, *ipv6, *quick, *sampleMode)
+	ips, err := collectIPs(*sample, *ipv6, isQuick, *sampleMode)
 	if err != nil {
 		return err
 	}
