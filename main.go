@@ -149,6 +149,7 @@ func run() error {
 	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔；--quick 模式默认不筛选地区，除非你明确传 --region")
 	top := flag.Int("top", 10, "测速的 IP 数量（按延迟取前 N 个）")
 	sample := flag.Int("sample", 1, "每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
+	sampleMode := flag.String("sample-mode", "random", "全样本取样模式：random（每 /24 随机取代表 IP，每次运行都不同，和 iSH 脚本一致；默认）或 fixed（固定均匀取点，每次运行结果相同，可复现）；只影响全样本模式，--quick 始终随机")
 	quick := flag.Bool("quick", false, "快速模式：每 CIDR 随机取样 8 个 IP（共约 120 个，每次运行都不同，结果不可复现），适合 iSH 等慢速环境；默认不筛选地区；和 --sample 互斥")
 	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）")
 	outDir := flag.String("out", ".", "输出目录（result.csv 和 best.txt）")
@@ -164,6 +165,8 @@ func run() error {
 		fmt.Fprintln(out, "  再筛亚太地区，按延迟排序取前 10 个测速，跑完约几分钟。")
 		fmt.Fprintln(out, "  加 --quick 改成快速模式：每 CIDR 随机取 8 个 IP，共约 120 个，适合 iSH；")
 		fmt.Fprintln(out, "  每次运行取样都不同，结果不可复现；快速模式默认不筛选地区（除非你自己传 --region）。")
+		fmt.Fprintln(out, "  全样本默认随机取样（--sample-mode random）：每个 /24 随机取一个代表 IP，")
+		fmt.Fprintln(out, "  每次运行都不同（和 iSH 脚本一致）；想固定下来可复现就加 --sample-mode fixed。")
 		fmt.Fprintln(out, "  默认对 rncdn.10jqka.de5.net 验证 SNI：只保留对该域名能通的 IP，")
 		fmt.Fprintln(out, "  避免筛出测速很快、但你的域名在它上面不通的 IP（2026-12-01 教训：")
 		fmt.Fprintln(out, "  162.159.48.128 对 rncdn.10jqka.de5.net 就不通）。")
@@ -185,6 +188,9 @@ func run() error {
 	})
 	*regionRaw = effectiveRegion(*regionRaw, *quick, regionSet)
 
+	if *sampleMode != "random" && *sampleMode != "fixed" {
+		return fmt.Errorf("--sample-mode 只能是 random 或 fixed，当前值：%q", *sampleMode)
+	}
 	if *sample < 1 {
 		*sample = 1
 	}
@@ -212,11 +218,11 @@ func run() error {
 	}
 
 	fmt.Println("=== Cloudflare IP 优选工具 ===")
-	fmt.Printf("参数: sample=%d  top=%d  timeout=%ds  ipv6=%v  region=%s  out=%s\n",
-		*sample, *top, *timeoutSec, *ipv6, regionText, *outDir)
+	fmt.Printf("参数: sample=%d  top=%d  timeout=%ds  ipv6=%v  region=%s  out=%s  sample-mode=%s\n",
+		*sample, *top, *timeoutSec, *ipv6, regionText, *outDir, *sampleMode)
 	fmt.Println()
 
-	ips, err := collectIPs(*sample, *ipv6, *quick)
+	ips, err := collectIPs(*sample, *ipv6, *quick, *sampleMode)
 	if err != nil {
 		return err
 	}
@@ -310,7 +316,7 @@ func shouldPause() bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-func collectIPs(sample int, withIPv6 bool, quick bool) ([]string, error) {
+func collectIPs(sample int, withIPv6 bool, quick bool, sampleMode string) ([]string, error) {
 	fmt.Println("正在获取 Cloudflare 官方 IP 段...")
 	v4, err := getCIDRs(4)
 	if err != nil {
@@ -331,6 +337,11 @@ func collectIPs(sample int, withIPv6 bool, quick bool) ([]string, error) {
 
 	seen := make(map[string]bool)
 	var ips []string
+	random := sampleMode == "random"
+	var rnd *rand.Rand
+	if random {
+		rnd = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
 	for _, cidr := range cidrs {
 		var sampled []string
 		if quick {
@@ -339,7 +350,7 @@ func collectIPs(sample int, withIPv6 bool, quick bool) ([]string, error) {
 				sampled = sampleRandom(p.Masked(), 8)
 			}
 		} else {
-			sampled = samplePrefix(cidr, sample)
+			sampled = samplePrefix(cidr, sample, random, rnd)
 		}
 		for _, ip := range sampled {
 			if !seen[ip] {
@@ -350,8 +361,10 @@ func collectIPs(sample int, withIPv6 bool, quick bool) ([]string, error) {
 	}
 	if quick {
 		fmt.Printf("快速模式：每 CIDR 随机取样 8 个 IP（每次运行都不同），共得到 %d 个待测 IP\n", len(ips))
+	} else if random {
+		fmt.Printf("全样本（随机取样）：每 /24 段随机取 %d 个代表 IP，共得到 %d 个待测 IP（每次运行都不同）\n", sample, len(ips))
 	} else {
-		fmt.Printf("全样本：每 /24 段取样 %d 个代表 IP，共得到 %d 个待测 IP（覆盖全部 /24 段）\n", sample, len(ips))
+		fmt.Printf("全样本（固定取样）：每 /24 段取样 %d 个代表 IP，共得到 %d 个待测 IP（覆盖全部 /24 段，每次运行相同）\n", sample, len(ips))
 	}
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("没有采样到任何 IP")
@@ -445,17 +458,110 @@ func fetchFallbackCIDRs(version int) ([]string, error) {
 // 代表 IP（k=1 时取 .128，避开网络地址 .0 和广播地址 .255）；前缀大于等于
 // /24 的段或 IPv6 段沿用旧逻辑，在整个段内均匀取 k 个。这样 15 个官方 IPv4
 // 段共覆盖 5956 个 /24 段，而不是每段只抽几个点。
-func samplePrefix(cidr string, k int) []string {
+func samplePrefix(cidr string, k int, random bool, rnd *rand.Rand) []string {
 	p, err := netip.ParsePrefix(cidr)
 	if err != nil {
 		return nil
 	}
 	p = p.Masked()
 	addr := p.Addr()
+	if random {
+		if addr.Is4() && p.Bits() < 24 {
+			return samplePer24Random(p, k, rnd)
+		}
+		return sampleEvenRandom(p, k, rnd)
+	}
 	if addr.Is4() && p.Bits() < 24 {
 		return samplePer24(p, k)
 	}
 	return sampleEven(p, k)
+}
+
+// samplePer24Random 把一个 IPv4 CIDR 拆成 /24 子段，每段随机取 k 个不同的代表 IP
+// （主机位 1~254，避开 .0 和 .255），每次运行的结果都不同。
+func samplePer24Random(p netip.Prefix, k int, rnd *rand.Rand) []string {
+	base := p.Addr().As4()
+	// /24 子段个数 = 2^(24 - prefixBits)
+	nSubnets := 1 << (24 - p.Bits())
+	baseInt := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+	kk := k
+	if kk > 254 {
+		kk = 254
+	}
+	if kk <= 0 {
+		return nil
+	}
+	var out []string
+	for s := 0; s < nSubnets; s++ {
+		subBase := baseInt + uint32(s)<<8
+		seen := make(map[int]bool, kk)
+		for len(seen) < kk {
+			host := rnd.Intn(254) + 1 // 1~254
+			if seen[host] {
+				continue
+			}
+			seen[host] = true
+			ipInt := subBase + uint32(host)
+			ip := netip.AddrFrom4([4]byte{byte(ipInt >> 24), byte(ipInt >> 16), byte(ipInt >> 8), byte(ipInt)})
+			out = append(out, ip.String())
+		}
+	}
+	return out
+}
+
+// sampleEvenRandom 在整个 CIDR 内随机取最多 k 个不同的地址，每次运行的结果都不同。
+// IPv4 段有 3 个以上地址时避开网络地址和广播地址。
+func sampleEvenRandom(p netip.Prefix, k int, rnd *rand.Rand) []string {
+	addr := p.Addr()
+	byteLen := 4
+	if addr.Is6() {
+		byteLen = 16
+	}
+	hostBits := addr.BitLen() - p.Bits()
+	base := new(big.Int).SetBytes(addr.AsSlice())
+	count := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+
+	// 可取的偏移范围：IPv4 且地址数 > 2 时从 1 取到 count-2（避开 .0 和广播），其余从 0 取到 count-1
+	start := big.NewInt(0)
+	total := new(big.Int).Set(count)
+	if addr.Is4() && count.Cmp(big.NewInt(2)) > 0 {
+		start = big.NewInt(1)
+		total.Sub(count, big.NewInt(2))
+	}
+	if total.Sign() <= 0 {
+		return nil
+	}
+	kk := k
+	if total.Cmp(big.NewInt(int64(kk))) < 0 {
+		kk = int(total.Int64())
+	}
+	if kk <= 0 {
+		return nil
+	}
+
+	seen := make(map[string]bool, kk)
+	out := make([]string, 0, kk)
+	for len(out) < kk {
+		off := new(big.Int).Rand(rnd, total)
+		off.Add(off, start)
+		ipInt := new(big.Int).Add(base, off)
+		b := ipInt.Bytes()
+		buf := make([]byte, byteLen)
+		copy(buf[byteLen-len(b):], b)
+		var a netip.Addr
+		if byteLen == 4 {
+			a = netip.AddrFrom4([4]byte(buf))
+		} else {
+			a = netip.AddrFrom16([16]byte(buf))
+		}
+		s := a.String()
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // samplePer24 把一个 IPv4 CIDR 拆成 /24 子段，每段取 k 个代表 IP。

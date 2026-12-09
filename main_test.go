@@ -1,14 +1,15 @@
 package main
 
 import (
+	"math/rand"
 	"net/netip"
 	"strings"
 	"testing"
 )
 
 func TestSamplePrefix(t *testing.T) {
-	// /22 含 4 个 /24 段，每段取 1 个代表 IP，共 4 个，取 .128
-	ips := samplePrefix("103.21.244.0/22", 1)
+	// 固定模式（fixed）：/22 含 4 个 /24 段，每段取 1 个代表 IP，共 4 个，取 .128
+	ips := samplePrefix("103.21.244.0/22", 1, false, nil)
 	if len(ips) != 4 {
 		t.Fatalf("want 4 ips, got %d: %v", len(ips), ips)
 	}
@@ -19,7 +20,7 @@ func TestSamplePrefix(t *testing.T) {
 		}
 	}
 	// 每段取 2 个：/22 应得 8 个，同一 /24 内为 .64 和 .192
-	ips = samplePrefix("103.21.244.0/22", 2)
+	ips = samplePrefix("103.21.244.0/22", 2, false, nil)
 	if len(ips) != 8 {
 		t.Fatalf("want 8 ips, got %d: %v", len(ips), ips)
 	}
@@ -33,12 +34,75 @@ func TestSamplePrefix(t *testing.T) {
 		}
 	}
 	// /32 只有一个地址
-	if got := samplePrefix("1.2.3.4/32", 8); len(got) != 1 || got[0] != "1.2.3.4" {
+	if got := samplePrefix("1.2.3.4/32", 8, false, nil); len(got) != 1 || got[0] != "1.2.3.4" {
 		t.Fatalf("/32 sample = %v", got)
 	}
 	// /20 含 16 个 /24 段
-	if got := samplePrefix("173.245.48.0/20", 1); len(got) != 16 {
+	if got := samplePrefix("173.245.48.0/20", 1, false, nil); len(got) != 16 {
 		t.Fatalf("/20 want 16 ips, got %d", len(got))
+	}
+}
+
+func TestSamplePrefixRandom(t *testing.T) {
+	// 随机模式：/22 含 4 个 /24 段，每段随机取 1 个，共 4 个不同 IP，都在段内且避开 .0/.255
+	ips := samplePrefix("103.21.244.0/22", 1, true, rand.New(rand.NewSource(1)))
+	if len(ips) != 4 {
+		t.Fatalf("want 4 ips, got %d: %v", len(ips), ips)
+	}
+	seen := map[string]bool{}
+	for _, ip := range ips {
+		if seen[ip] {
+			t.Fatalf("duplicate ip: %s", ip)
+		}
+		seen[ip] = true
+		if !strings.HasPrefix(ip, "103.21.24") {
+			t.Fatalf("ip %s not in 103.21.244.0/22", ip)
+		}
+		if strings.HasSuffix(ip, ".0") || strings.HasSuffix(ip, ".255") {
+			t.Fatalf("sample should not be network/broadcast address: %s", ip)
+		}
+	}
+	// 每段取 2 个：/22 应得 8 个，同一 /24 内的两个应不同
+	ips = samplePrefix("103.21.244.0/22", 2, true, rand.New(rand.NewSource(2)))
+	if len(ips) != 8 {
+		t.Fatalf("want 8 ips, got %d: %v", len(ips), ips)
+	}
+	if ips[0] == ips[1] {
+		t.Fatalf("same /24 got duplicate samples: %v", ips[:2])
+	}
+	// 两次取样（不同种子）在大段上几乎必然不同（结果不可复现）
+	a := samplePrefix("104.16.0.0/13", 1, true, rand.New(rand.NewSource(3)))
+	b := samplePrefix("104.16.0.0/13", 1, true, rand.New(rand.NewSource(4)))
+	same := true
+	for i := range a {
+		if a[i] != b[i] {
+			same = false
+			break
+		}
+	}
+	if same {
+		t.Fatalf("two random samples are identical, expected them to differ")
+	}
+	// /32 只有一个地址
+	if got := samplePrefix("1.2.3.4/32", 8, true, rand.New(rand.NewSource(5))); len(got) != 1 || got[0] != "1.2.3.4" {
+		t.Fatalf("/32 sample = %v", got)
+	}
+	// /20 含 16 个 /24 段
+	if got := samplePrefix("173.245.48.0/20", 1, true, rand.New(rand.NewSource(6))); len(got) != 16 {
+		t.Fatalf("/20 want 16 ips, got %d", len(got))
+	}
+	// IPv6 随机取样：/32 取 2 个，应在段内且不同
+	v6 := samplePrefix("2606:4700::/32", 2, true, rand.New(rand.NewSource(7)))
+	if len(v6) != 2 {
+		t.Fatalf("v6 want 2 ips, got %v", v6)
+	}
+	if v6[0] == v6[1] {
+		t.Fatalf("v6 duplicate: %v", v6)
+	}
+	for _, ip := range v6 {
+		if !strings.HasPrefix(ip, "2606:4700:") {
+			t.Fatalf("v6 ip %s not in 2606:4700::/32", ip)
+		}
 	}
 }
 

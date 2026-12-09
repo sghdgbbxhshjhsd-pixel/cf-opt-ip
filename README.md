@@ -4,7 +4,7 @@
 
 ## 下载
 
-在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.4.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.4.0)：
+在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.5.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.5.0)：
 
 | 文件 | 用在哪 | 怎么用 |
 |---|---|---|
@@ -16,7 +16,7 @@
 
 流程分三步走：
 
-1. **第 1 步，测延迟选可用 IP**：从 `https://www.cloudflare.com/ips-v4` 拉取官方 IPv4 段（失败时用 `https://api.cloudflare.com/client/v4/ips` 备用接口），**全样本：把每个段拆成 /24 子段，每个 /24 取 1 个代表 IP（默认 `.128`），15 个官方段共覆盖 5956 个 /24 段**。每个 IP 直连 TCP 443 测延迟，再请求 `https://<IP>/cdn-cgi/trace`（Host / SNI 均为 `speed.cloudflare.com`）拿到 `colo=` 机场代码，两个都失败的 IP 直接丢弃。
+1. **第 1 步，测延迟选可用 IP**：从 `https://www.cloudflare.com/ips-v4` 拉取官方 IPv4 段（失败时用 `https://api.cloudflare.com/client/v4/ips` 备用接口），**全样本：把每个段拆成 /24 子段，每个 /24 随机取 1 个代表 IP（默认随机取样，每次运行都不同，和 iSH 脚本一致；想固定下来可复现就加 `--sample-mode fixed`），15 个官方段共覆盖 5956 个 /24 段**。每个 IP 直连 TCP 443 测延迟，再请求 `https://<IP>/cdn-cgi/trace`（Host / SNI 均为 `speed.cloudflare.com`）拿到 `colo=` 机场代码，两个都失败的 IP 直接丢弃。
 2. **第 2 步，筛地区**：默认只留**亚太热门地区**：香港 HKG、新加坡 SIN、日本东京 NRT/HND、日本大阪 KIX、韩国首尔 ICN，共 6 个机场码。
 3. **第 2.5 步，验证域名 SNI（默认对 `rncdn.10jqka.de5.net`；传 `--domain ""` 则跳过）**：按延迟从低到高，对每个候选 IP 做一次 SNI 握手（`curl --resolve "域名:443:IP" https://域名/`），只保留返回 200/301/302/400 的 IP。WS 节点对 `GET /` 回 400 就是通了；403、超时、握手失败的直接丢弃。最多验 100 个候选，凑够 `--top` 个能通的为止。
 4. **第 3 步，按延迟排序再测速**：亚太 IP 按延迟从低到高排，取前 N 个（默认 10 个），每个下载 20 MB（`speed.cloudflare.com/__down?bytes=20000000`，单 IP 上限 15 秒），算出 MB/s，最后按速度、再按延迟排序输出。
@@ -73,6 +73,7 @@ sh cf-opt-ip-ish.sh --domain ""
   cf-opt-ip-windows-amd64.exe --region HKG,SIN --top 5
   cf-opt-ip-windows-amd64.exe --region 香港 --top 10
   cf-opt-ip-windows-amd64.exe --ipv6 --top 5
+  cf-opt-ip-windows-amd64.exe --sample-mode fixed
   cf-opt-ip-windows-amd64.exe --help
   ```
 
@@ -83,6 +84,7 @@ sh cf-opt-ip-ish.sh --domain ""
 | `--region` | 亚太 | 地区筛选：地区组（`亚太`、`欧洲`、`北美`）、机场代码（`HKG,SIN`）、中文名（`香港`），`--region 全部` 不筛选 |
 | `--top` | 10 | 测速的 IP 数量（按延迟取前 N 个） |
 | `--sample` | 1 | 每个 /24 段取样的代表 IP 数；改成 2 就是每个 /24 取 2 个（约 11912 个 IP），跑得更久 |
+| `--sample-mode` | random | 全样本取样模式：`random`（每 /24 随机取代表 IP，每次运行都不同，默认）和 `fixed`（固定均匀取点，每次运行结果相同，可复现）；只影响全样本模式，`--quick` 始终随机 |
 | `--quick` | 关闭 | 快速模式：每 CIDR 随机取样 8 个 IP（共约 120 个，每次运行都不同，结果不可复现），适合 iSH 等慢速环境；默认不筛选地区 |
 | `--timeout` | 2 | TCP 连接超时（秒） |
 | `--out` | 当前目录 | 输出目录（`result.csv` 和 `best.txt`） |
