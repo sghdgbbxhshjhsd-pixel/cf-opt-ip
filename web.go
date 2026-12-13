@@ -169,13 +169,14 @@ const indexHTML = `<!DOCTYPE html>
   .row input[type=number], .row input[type=text] { width: 130px; padding: 6px 8px; border: 1px solid #d5dde5; border-radius: 7px; font-size: 13px; text-align: right; }
   .row input[type=text].wide { width: 190px; text-align: left; }
   .unit { color: #93a3b3; font-size: 12px; width: 34px; }
-  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+  .seg { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px; }
   .seg button { border: 1px solid #d5dde5; background: #fff; border-radius: 9px; padding: 9px 8px; cursor: pointer; text-align: left; }
   .seg button b { display: block; font-size: 13px; color: #1c2733; }
   .seg button span { font-size: 11px; color: #6b7a89; }
   .seg button.active { border-color: #0e9f8a; background: #eef8f6; box-shadow: inset 0 0 0 1px #0e9f8a; }
   .checks { display: flex; gap: 16px; font-size: 13px; margin-bottom: 8px; }
   .checks label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  textarea { width: 100%; min-height: 92px; padding: 8px 10px; border: 1px solid #d5dde5; border-radius: 8px; font-family: Consolas, monospace; font-size: 13px; resize: vertical; }
   .estimate { font-size: 12px; color: #6b7a89; background: #f7f9fb; border-radius: 7px; padding: 7px 10px; margin-bottom: 10px; }
   .switch { position: relative; width: 42px; height: 24px; flex: none; }
   .switch input { opacity: 0; width: 0; height: 0; }
@@ -239,14 +240,21 @@ const indexHTML = `<!DOCTYPE html>
       <div class="group">
         <h3>取样模式</h3>
         <div class="seg">
-          <button type="button" id="modeQuick"><b>快速扫描</b><span>每段随机抽样，每次不同</span></button>
-          <button type="button" id="modeFull"><b>高覆盖</b><span>每 /24 一个，约 5956 个</span></button>
+          <button type="button" id="modeQuick"><b>快速扫描</b><span>每段随机抽样</span></button>
+          <button type="button" id="modeFull"><b>高覆盖</b><span>每 /24 一个</span></button>
+          <button type="button" id="modeCustom"><b>指定目标</b><span>自己填 IP/域名</span></button>
         </div>
+        <div id="customBlock" style="display:none">
+          <textarea id="customTargets" spellcheck="false" placeholder="每行一个 IP 或域名，例如：&#10;104.21.87.236&#10;rncdn.10jqka.de5.net"></textarea>
+          <div class="hint" style="margin:6px 0 10px">域名会先解析成 IP 再逐个测；指定目标全部测速、不按丢包/延迟上限淘汰。测速走 speed.cloudflare.com，指定 IP 需是 Cloudflare 边缘 IP 才能测出速度。</div>
+        </div>
+        <div id="rangeBlock">
         <div class="checks">
           <label><input type="checkbox" id="useIPv4" checked> IPv4（15 段）</label>
           <label><input type="checkbox" id="useIPv6"> IPv6（7 段）</label>
         </div>
         <div class="row" id="perRangeRow"><label>每段抽样</label><span><input type="number" id="samplesPerRange" min="1" max="500"> <span class="unit">个</span></span></div>
+        </div>
         <div class="estimate" id="estimate"></div>
       </div>
 
@@ -358,7 +366,8 @@ function readConfig() {
     speedDataMB: num("speedDataMB"),
     speedDurationSec: num("speedDurationSec"),
     speedConcurrency: num("speedConcurrency"),
-    region: "全部"
+    region: "全部",
+    customTargets: $("customTargets").value.split(/[\n,，;；\s]+/).filter(function(s) { return s.trim() !== ""; })
   };
 }
 
@@ -381,16 +390,23 @@ function applyConfig(c) {
   $("speedDataMB").value = c.speedDataMB;
   $("speedDurationSec").value = c.speedDurationSec;
   $("speedConcurrency").value = c.speedConcurrency;
+  $("customTargets").value = (c.customTargets || []).join("\n");
   refreshMode();
 }
 
 function refreshMode() {
   $("modeQuick").classList.toggle("active", mode === "quick");
   $("modeFull").classList.toggle("active", mode === "full");
+  $("modeCustom").classList.toggle("active", mode === "custom");
+  $("customBlock").style.display = mode === "custom" ? "block" : "none";
+  $("rangeBlock").style.display = mode === "custom" ? "none" : "block";
   $("perRangeRow").style.display = mode === "quick" ? "flex" : "none";
   $("domainFields").style.display = $("domainValidation").checked ? "block" : "none";
   var ranges = ($("useIPv4").checked ? 15 : 0) + ($("useIPv6").checked ? 7 : 0);
-  if (mode === "quick") {
+  if (mode === "custom") {
+    var lines = $("customTargets").value.split(/[\n,，;；\s]+/).filter(function(s) { return s.trim() !== ""; });
+    $("estimate").textContent = lines.length ? ("指定目标 " + lines.length + " 个，域名解析后逐个测速") : "填入 IP 或域名后点开始测试";
+  } else if (mode === "quick") {
     $("estimate").textContent = "预计 " + (ranges * num("samplesPerRange")) + " 个候选 · " + ranges + " 段 × 每段 " + num("samplesPerRange");
   } else {
     $("estimate").textContent = "高覆盖：IPv4 每 /24 一个约 5956 个" + ($("useIPv6").checked ? "，IPv6 每段 1 个" : "") + "，耗时较长，建议调低每 IP 探测次数。";
@@ -398,6 +414,7 @@ function refreshMode() {
 }
 
 function renderSteps(stage, done) {
+  if (stage === "解析目标") stage = "官方网段";
   var idx = STAGES.indexOf(stage);
   var html = "";
   for (var i = 0; i < STAGES.length; i++) {
@@ -501,6 +518,8 @@ function copyText(text, btn) {
 
 $("modeQuick").addEventListener("click", function() { mode = "quick"; refreshMode(); });
 $("modeFull").addEventListener("click", function() { mode = "full"; refreshMode(); });
+$("modeCustom").addEventListener("click", function() { mode = "custom"; refreshMode(); });
+$("customTargets").addEventListener("input", refreshMode);
 ["useIPv4", "useIPv6", "samplesPerRange", "domainValidation"].forEach(function(id) {
   $(id).addEventListener("change", refreshMode);
   $(id).addEventListener("input", refreshMode);

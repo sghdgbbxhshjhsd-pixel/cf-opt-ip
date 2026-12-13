@@ -22,27 +22,28 @@ import (
 // Config holds every scan option, shared by the CLI and the web GUI.
 // It mirrors the iOS app's visual config panel.
 type Config struct {
-	Mode                 string `json:"mode"` // "quick" | "full"
-	SamplesPerRange      int    `json:"samplesPerRange"`
-	SamplePer24          int    `json:"samplePer24"`
-	SampleMode           string `json:"sampleMode"` // "random" | "fixed" (full mode)
-	UseIPv4              bool   `json:"useIPv4"`
-	UseIPv6              bool   `json:"useIPv6"`
-	Port                 int    `json:"port"`
-	TimeoutMs            int    `json:"timeoutMs"`
-	ProbesPerIP          int    `json:"probesPerIP"`
-	Concurrency          int    `json:"concurrency"`
-	LossCapPercent       int    `json:"lossCapPercent"`
-	LatencyCapMs         int    `json:"latencyCapMs"` // 0 = unlimited
-	DomainValidation     bool   `json:"domainValidation"`
-	Domain               string `json:"domain"`
-	ValidationPath       string `json:"validationPath"`
-	ValidationCandidates int    `json:"validationCandidates"`
-	SpeedCandidates      int    `json:"speedCandidates"`
-	SpeedDataMB          int    `json:"speedDataMB"`
-	SpeedDurationSec     int    `json:"speedDurationSec"`
-	SpeedConcurrency     int    `json:"speedConcurrency"`
-	Region               string `json:"region"` // CLI only; "" or "全部" = no filter
+	Mode                 string   `json:"mode"` // "quick" | "full" | "custom"
+	SamplesPerRange      int      `json:"samplesPerRange"`
+	SamplePer24          int      `json:"samplePer24"`
+	SampleMode           string   `json:"sampleMode"` // "random" | "fixed" (full mode)
+	UseIPv4              bool     `json:"useIPv4"`
+	UseIPv6              bool     `json:"useIPv6"`
+	Port                 int      `json:"port"`
+	TimeoutMs            int      `json:"timeoutMs"`
+	ProbesPerIP          int      `json:"probesPerIP"`
+	Concurrency          int      `json:"concurrency"`
+	LossCapPercent       int      `json:"lossCapPercent"`
+	LatencyCapMs         int      `json:"latencyCapMs"` // 0 = unlimited
+	DomainValidation     bool     `json:"domainValidation"`
+	Domain               string   `json:"domain"`
+	ValidationPath       string   `json:"validationPath"`
+	ValidationCandidates int      `json:"validationCandidates"`
+	SpeedCandidates      int      `json:"speedCandidates"`
+	SpeedDataMB          int      `json:"speedDataMB"`
+	SpeedDurationSec     int      `json:"speedDurationSec"`
+	SpeedConcurrency     int      `json:"speedConcurrency"`
+	Region               string   `json:"region"`        // CLI only; "" or "全部" = no filter
+	CustomTargets        []string `json:"customTargets"` // mode=custom: user-specified IPs/domains
 }
 
 // guiDefaults are the desktop-panel defaults (screenshot-like).
@@ -73,7 +74,7 @@ func guiDefaults() Config {
 }
 
 func (c *Config) normalize() {
-	if c.Mode != "full" {
+	if c.Mode != "full" && c.Mode != "custom" {
 		c.Mode = "quick"
 	}
 	if c.SamplesPerRange < 1 {
@@ -212,8 +213,13 @@ func runScan(ctx context.Context, cfg Config, update func(ScanState)) ([]probeRe
 		return nil, err
 	}
 
-	state.Stage = "官方网段"
-	state.Message = "同步 Cloudflare 官方 IP 段…"
+	if cfg.Mode == "custom" {
+		state.Stage = "解析目标"
+		state.Message = "解析指定 IP / 域名…"
+	} else {
+		state.Stage = "官方网段"
+		state.Message = "同步 Cloudflare 官方 IP 段…"
+	}
 	emit()
 	ips, err := collectIPsCfg(cfg)
 	if err != nil {
@@ -240,6 +246,9 @@ func runScan(ctx context.Context, cfg Config, update func(ScanState)) ([]probeRe
 	}
 	state.QualifiedCount = len(results)
 	if len(results) == 0 {
+		if cfg.Mode == "custom" {
+			return fail(fmt.Errorf("指定目标都连不上（TCP 探测全部失败），检查 IP/域名和探测端口"))
+		}
 		return fail(fmt.Errorf("没有可用 IP，放宽丢包/延迟上限或换个网络再试"))
 	}
 
@@ -266,20 +275,31 @@ func runScan(ctx context.Context, cfg Config, update func(ScanState)) ([]probeRe
 		state.Message = fmt.Sprintf("验证域名 %s…", cfg.Domain)
 		state.Progress = -1
 		emit()
-		filtered, checked := checkDomainBatchCfg(ctx, results, cfg)
-		if ctx.Err() != nil {
-			return fail(ctx.Err())
+		if cfg.Mode == "custom" {
+			// Custom targets: annotate every target, never filter them out —
+			// the user asked about these IPs specifically.
+			annotated, _ := checkDomainBatchCfg(ctx, results, cfg, len(results), false)
+			if ctx.Err() != nil {
+				return fail(ctx.Err())
+			}
+			validated = annotated
+		} else {
+			filtered, checked := checkDomainBatchCfg(ctx, results, cfg, cfg.ValidationCandidates, true)
+			if ctx.Err() != nil {
+				return fail(ctx.Err())
+			}
+			if len(filtered) == 0 {
+				state.Results = toResultsJSON(results)
+				emit()
+				return fail(fmt.Errorf("验过的 %d 个 IP 没有一个能通 %s：可能域名写错、域名不在 Cloudflare 上，或当前网络下这些节点都不带这个域名", checked, cfg.Domain))
+			}
+			validated = filtered
 		}
-		if len(filtered) == 0 {
-			state.Results = toResultsJSON(results)
-			emit()
-			return fail(fmt.Errorf("验过的 %d 个 IP 没有一个能通 %s：可能域名写错、域名不在 Cloudflare 上，或当前网络下这些节点都不带这个域名", checked, cfg.Domain))
-		}
-		validated = filtered
 	} else {
 		validated = results
 	}
-	if len(validated) > cfg.SpeedCandidates {
+	// Custom mode speed-tests every specified target; scan mode caps at top N.
+	if cfg.Mode != "custom" && len(validated) > cfg.SpeedCandidates {
 		validated = validated[:cfg.SpeedCandidates]
 	}
 
@@ -343,8 +363,68 @@ func bestSpeed(rs []probeResult) float64 {
 	return best
 }
 
+// collectCustomTargets resolves user-specified IPs/domains to candidate IPs.
+func collectCustomTargets(targets []string) ([]string, error) {
+	seen := make(map[string]bool)
+	var ips []string
+	var unresolved []string
+	for _, raw := range targets {
+		t := cleanTarget(raw)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if addr, err := netip.ParseAddr(t); err == nil {
+			ip := addr.String()
+			if !seen[ip] {
+				seen[ip] = true
+				ips = append(ips, ip)
+			}
+			continue
+		}
+		resolved, err := net.LookupIP(t)
+		if err != nil || len(resolved) == 0 {
+			unresolved = append(unresolved, t)
+			continue
+		}
+		for _, rip := range resolved {
+			ip := rip.String()
+			if !seen[ip] {
+				seen[ip] = true
+				ips = append(ips, ip)
+			}
+		}
+	}
+	if len(ips) == 0 {
+		if len(unresolved) > 0 {
+			return nil, fmt.Errorf("指定目标无法解析：%s", strings.Join(unresolved, "、"))
+		}
+		return nil, fmt.Errorf("没有指定 IP 或域名")
+	}
+	return ips, nil
+}
+
+// cleanTarget tolerates pasted URLs: https://example.com/path, example.com:443.
+func cleanTarget(t string) string {
+	t = strings.TrimSpace(t)
+	if i := strings.Index(t, "://"); i >= 0 {
+		t = t[i+3:]
+	}
+	if i := strings.IndexAny(t, "/?#"); i >= 0 {
+		t = t[:i]
+	}
+	if strings.Count(t, ":") == 1 {
+		if host, _, err := net.SplitHostPort(t); err == nil {
+			t = host
+		}
+	}
+	return strings.TrimSpace(t)
+}
+
 // collectIPsCfg fetches official CIDRs and samples candidate IPs per config.
 func collectIPsCfg(cfg Config) ([]string, error) {
+	if cfg.Mode == "custom" {
+		return collectCustomTargets(cfg.CustomTargets)
+	}
 	var cidrs []string
 	if cfg.UseIPv4 {
 		v4, err := getCIDRs(4)
@@ -463,6 +543,7 @@ func probeAllCfg(ctx context.Context, ips []string, cfg Config, onProgress func(
 
 // probeIPCfg runs the per-IP latency probes plus the TLS handshake test.
 func probeIPCfg(ctx context.Context, ip string, cfg Config) (probeResult, bool) {
+	custom := cfg.Mode == "custom"
 	timeout := time.Duration(cfg.TimeoutMs) * time.Millisecond
 	allowedFailures := cfg.LossCapPercent * cfg.ProbesPerIP / 100
 	var latencies []float64
@@ -478,7 +559,7 @@ func probeIPCfg(ctx context.Context, ip string, cfg Config) (probeResult, bool) 
 			latencies = append(latencies, float64(time.Since(start).Microseconds())/1000.0)
 		} else {
 			failures++
-			if failures > allowedFailures {
+			if !custom && failures > allowedFailures {
 				return probeResult{}, false
 			}
 		}
@@ -496,7 +577,7 @@ func probeIPCfg(ctx context.Context, ip string, cfg Config) (probeResult, bool) 
 		}
 	}
 	avg /= float64(len(latencies))
-	if cfg.LatencyCapMs > 0 && avg > float64(cfg.LatencyCapMs) {
+	if !custom && cfg.LatencyCapMs > 0 && avg > float64(cfg.LatencyCapMs) {
 		return probeResult{}, false
 	}
 	variance := 0.0
@@ -505,11 +586,15 @@ func probeIPCfg(ctx context.Context, ip string, cfg Config) (probeResult, bool) 
 	}
 	jitter := math.Sqrt(variance / float64(len(latencies)))
 
-	// TLS handshake test on the port (also fetches colo). Required: an IP
-	// where TLS does not work is useless for a VLESS+WS+TLS node.
+	// TLS handshake test on the port (also fetches colo). Required in scan
+	// mode: an IP where TLS does not work is useless for a VLESS+WS+TLS node.
+	// Custom targets are kept even if trace fails, with colo/TLS left blank.
 	colo, loc, tlsMs, err := traceViaIPCfg(ip, cfg.Port, traceHTTPTimeout)
 	if err != nil {
-		return probeResult{}, false
+		if !custom {
+			return probeResult{}, false
+		}
+		colo, loc, tlsMs = "", "", 0
 	}
 	return probeResult{
 		IP:           ip,
@@ -606,13 +691,13 @@ func checkDomainViaIPCfg(ip, domain, path string, port int, timeout time.Duratio
 	return resp.StatusCode
 }
 
-// checkDomainBatchCfg validates the lowest-latency candidates concurrently,
-// returning those that pass (latency-sorted, at most SpeedCandidates) and
-// how many were checked.
-func checkDomainBatchCfg(ctx context.Context, sorted []probeResult, cfg Config) ([]probeResult, int) {
+// checkDomainBatchCfg validates the lowest-latency candidates concurrently.
+// With filter=true it returns only passing IPs; with filter=false it returns
+// every checked IP annotated with its status. Also returns how many checked.
+func checkDomainBatchCfg(ctx context.Context, sorted []probeResult, cfg Config, limit int, filter bool) ([]probeResult, int) {
 	n := len(sorted)
-	if n > cfg.ValidationCandidates {
-		n = cfg.ValidationCandidates
+	if n > limit {
+		n = limit
 	}
 	type verdict struct {
 		idx  int
@@ -658,18 +743,15 @@ func checkDomainBatchCfg(ctx context.Context, sorted []probeResult, cfg Config) 
 	wg.Wait()
 	close(out)
 
-	passed := make([]probeResult, 0, cfg.SpeedCandidates)
+	passed := make([]probeResult, 0, n)
 	for v := range out {
-		if sniStatusPass(v.code) {
+		if !filter || sniStatusPass(v.code) {
 			r := sorted[v.idx]
 			r.SNIStatus = v.code
 			passed = append(passed, r)
 		}
 	}
 	sortByLatency(passed)
-	if len(passed) > cfg.SpeedCandidates {
-		passed = passed[:cfg.SpeedCandidates]
-	}
 	return passed, n
 }
 

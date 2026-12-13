@@ -171,6 +171,7 @@ func run() error {
 	speedMB := flag.Int("speed-mb", 20, "测速数据量（MB）")
 	speedTimeout := flag.Int("speed-timeout", 15, "测速时长上限（秒）")
 	speedConcurrency := flag.Int("speed-concurrency", 1, "测速并发（1 = 单并发，最接近真实单线程速度）")
+	targets := flag.String("targets", "", "指定 IP 或域名测速（逗号/空格分隔，可多个；域名先解析成 IP；指定后进入指定目标模式，不扫官方段）")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
 		fmt.Fprintln(out, "Cloudflare IP 优选工具（Windows 版）")
@@ -180,6 +181,7 @@ func run() error {
 		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe --gui            同上，显式打开面板")
 		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe --cli [参数]     命令行模式，输出 result.csv 和 best.txt")
 		fmt.Fprintln(out, "  传了扫描参数（如 --full）时自动走命令行模式。")
+		fmt.Fprintln(out, "  指定 IP/域名测速：面板里选「指定目标」填入，或命令行 --targets 1.2.3.4,example.com")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "默认规则（面板和命令行一致）：只测 Cloudflare 官方网段；每 IP 多次探测算延迟/抖动/丢包；")
 		fmt.Fprintln(out, "再做 443 TLS 握手测试（握手不通淘汰）；默认对 rncdn.10jqka.de5.net 验证 SNI，")
@@ -216,6 +218,14 @@ func run() error {
 	if !isQuick {
 		mode = "full"
 	}
+	var customTargets []string
+	if strings.TrimSpace(*targets) != "" {
+		mode = "custom"
+		region = "全部"
+		customTargets = strings.FieldsFunc(*targets, func(r rune) bool {
+			return r == ',' || r == '，' || r == ' ' || r == '\t' || r == '\n' || r == ';' || r == '；'
+		})
+	}
 	cfg := Config{
 		Mode:                 mode,
 		SamplesPerRange:      *perRange,
@@ -238,6 +248,7 @@ func run() error {
 		SpeedDurationSec:     *speedTimeout,
 		SpeedConcurrency:     *speedConcurrency,
 		Region:               region,
+		CustomTargets:        customTargets,
 	}
 
 	fmt.Println("=== Cloudflare IP 优选工具（命令行模式）===")

@@ -4,7 +4,7 @@
 
 ## 下载
 
-在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.6.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.6.0)：
+在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.7.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.7.0)：
 
 | 文件 | 用在哪 | 怎么用 |
 |---|---|---|
@@ -43,6 +43,7 @@ sh cf-opt-ip-ish.sh
 ```cmd
 cf-opt-ip-windows-amd64.exe --domain example.com
 cf-opt-ip-windows-amd64.exe --domain ""
+  cf-opt-ip-windows-amd64.exe --targets 104.21.87.236,rncdn.10jqka.de5.net
 ```
 
 ```sh
@@ -68,7 +69,7 @@ sh cf-opt-ip-ish.sh --domain ""
 
 不需要装 Go、Python，不需要管理员权限，Windows 10 / 11 双击就能跑。
 
-- **双击运行 = 可视化面板**：双击 `cf-opt-ip-windows-amd64.exe`，会自动打开浏览器面板（本地地址 `http://127.0.0.1:随机端口/`），左侧调选项、右侧看进度和结果，关掉黑色控制台窗口即退出。面板选项：取样模式（快速扫描/高覆盖）、IPv4/IPv6 网段、每段抽样、探测端口、单次超时、每 IP 探测次数、扫描并发、丢包上限、平均延迟上限、域名验证（开关/域名/路径/候选数）、下载测速（候选/数据量/时长/并发）。配置和最近一次结果保存在浏览器里，下次打开直接看。
+- **双击运行 = 可视化面板**：双击 `cf-opt-ip-windows-amd64.exe`，会自动打开浏览器面板（本地地址 `http://127.0.0.1:随机端口/`），左侧调选项、右侧看进度和结果，关掉黑色控制台窗口即退出。面板选项：取样模式（快速扫描/高覆盖/指定目标，自己填 IP 或域名测速，域名先解析成 IP、指定目标全部测速不淘汰）、IPv4/IPv6 网段、每段抽样、探测端口、单次超时、每 IP 探测次数、扫描并发、丢包上限、平均延迟上限、域名验证（开关/域名/路径/候选数）、下载测速（候选/数据量/时长/并发）。配置和最近一次结果保存在浏览器里，下次打开直接看。
 - **命令行运行**：传扫描参数或 `--cli` 走命令行，输出 `result.csv` 和 `best.txt`。在文件所在目录按住 Shift 点右键 → “在此处打开 PowerShell / 命令行窗口”，或按 Win+R 输入 `cmd` 后 `cd` 到该目录：
   ```cmd
   cf-opt-ip-windows-amd64.exe --cli
@@ -79,6 +80,7 @@ sh cf-opt-ip-ish.sh --domain ""
   cf-opt-ip-windows-amd64.exe --ipv6 --top 5
   cf-opt-ip-windows-amd64.exe --domain example.com
   cf-opt-ip-windows-amd64.exe --domain ""
+  cf-opt-ip-windows-amd64.exe --targets 104.21.87.236,rncdn.10jqka.de5.net
   cf-opt-ip-windows-amd64.exe --help
   ```
 
@@ -107,6 +109,7 @@ sh cf-opt-ip-ish.sh --domain ""
 | `--speed-concurrency` | 1 | 测速并发 |
 | `--region` | 亚太 | 地区筛选（仅命令行；快速扫描默认不筛，除非明确传） |
 | `--ipv6` | 关闭 | 同时测试 IPv6 段 |
+| `--targets` | 无 | 指定 IP 或域名测速（逗号/空格分隔，可多个；域名先解析成 IP） |
 | `--out` | 当前目录 | 输出目录（`result.csv` 和 `best.txt`） |
 
 ### 输出文件（命令行模式）

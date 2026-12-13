@@ -89,3 +89,48 @@ func TestSpeedAndSNILocal(t *testing.T) {
 		t.Fatalf("SNI code = %d, want 400 pass", code)
 	}
 }
+
+func TestCollectCustomTargets(t *testing.T) {
+	ips, err := collectCustomTargets([]string{"104.21.87.236", "https://localhost/path", "104.21.87.236", "  "})
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	found := false
+	for _, ip := range ips {
+		if ip == "104.21.87.236" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("specified IP missing from %v", ips)
+	}
+	if got := cleanTarget("https://example.com:443/path?x=1"); got != "example.com" {
+		t.Fatalf("cleanTarget = %q, want example.com", got)
+	}
+	if _, err := collectCustomTargets(nil); err == nil {
+		t.Fatal("empty targets should error")
+	}
+}
+
+func TestRunScanCustomLocal(t *testing.T) {
+	ip, port := localEdgeServer(t)
+	cfg := guiDefaults()
+	cfg.Mode = "custom"
+	cfg.CustomTargets = []string{ip}
+	cfg.Port = port
+	cfg.TimeoutMs = 2000
+	cfg.ProbesPerIP = 3
+	cfg.Domain = "example.com"
+	cfg.SpeedDataMB = 1
+	results, err := runScan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("custom scan failed: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
+	}
+	r := results[0]
+	if r.Colo != "TEST" || r.SNIStatus != 400 || r.SpeedMBs <= 0 {
+		t.Fatalf("unexpected custom result: %+v", r)
+	}
+}
