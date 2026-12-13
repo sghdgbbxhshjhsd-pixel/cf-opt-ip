@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -11,25 +10,20 @@ import (
 	"io"
 	"math/big"
 	"math/rand"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
 const (
-	traceHost          = "speed.cloudflare.com"
-	traceURL           = "https://speed.cloudflare.com/cdn-cgi/trace"
-	downloadURL        = "https://speed.cloudflare.com/__down?bytes=20000000"
-	latencyConcurrency = 100
-	traceHTTPTimeout   = 5 * time.Second
-	speedPerIPLimit    = 15 * time.Second
+	traceHost        = "speed.cloudflare.com"
+	traceURL         = "https://speed.cloudflare.com/cdn-cgi/trace"
+	traceHTTPTimeout = 5 * time.Second
 )
 
 var httpFetchClient = &http.Client{Timeout: 20 * time.Second}
@@ -107,13 +101,17 @@ var regionAliases = map[string][]string{
 }
 
 type probeResult struct {
-	IP         string
-	LatencyMs  float64
-	Colo       string
-	Loc        string
-	SpeedMBs   float64
-	SpeedBytes int64
-	SNIStatus  int // --domain 验证时对该域名返回的 HTTP 状态码；未验证时为 0
+	IP           string
+	LatencyMs    float64 // 平均延迟
+	MinLatencyMs float64 // 最低延迟
+	JitterMs     float64 // 抖动（延迟标准差）
+	LossPercent  float64 // 丢包率 %
+	TLSMs        float64 // TCP+TLS 握手耗时
+	Colo         string
+	Loc          string
+	SpeedMBs     float64
+	SpeedBytes   int64
+	SNIStatus    int // --domain 验证时对该域名返回的 HTTP 状态码；未验证时为 0
 }
 
 type regionFilter struct {
@@ -146,163 +144,131 @@ func main() {
 }
 
 func run() error {
-	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔；--quick 模式默认不筛选地区，除非你明确传 --region")
+	gui := flag.Bool("gui", false, "打开可视化面板（浏览器界面）；不传任何参数双击运行默认就是面板")
+	cli := flag.Bool("cli", false, "强制命令行模式")
+	listen := flag.Int("listen", 0, "面板监听端口（默认 0 = 自动选空闲端口，仅面板模式）")
+	noBrowser := flag.Bool("no-browser", false, "面板模式下不自动打开浏览器（仅打印地址）")
+
+	regionRaw := flag.String("region", "亚太", "地区筛选，默认 亚太；全部地区用 --region 全部；支持机场代码、中文名和地区组（亚太/欧洲/北美），逗号分隔；快速模式默认不筛选地区，除非你明确传 --region（面板模式不筛地区）")
 	top := flag.Int("top", 10, "测速的 IP 数量（按延迟取前 N 个）")
-	sample := flag.Int("sample", 1, "每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
-	sampleMode := flag.String("sample-mode", "random", "全样本取样模式：random（每 /24 随机取代表 IP，每次运行都不同，和 iSH 脚本一致；默认）或 fixed（固定均匀取点，每次运行结果相同，可复现）；只影响全样本模式，--quick 始终随机")
-	// --quick 保留兼容：现在默认就是快速模式，加不加都一样；和 --full 同时传时以 --full 为准。
-	flag.Bool("quick", false, "快速模式：每 CIDR 随机取样 8 个 IP（共约 120 个，每次运行都不同，结果不可复现），适合 iSH 等慢速环境；默认不筛选地区；和 --sample 互斥（现在默认就是快速模式，加不加 --quick 一样）")
-	full := flag.Bool("full", false, "全样本模式：每 /24 段取 1 个代表 IP（约 5956 个），默认筛亚太；不加 --full 时默认是快速模式（每 CIDR 随机取 8 个 IP，约 120 个，和 iSH 脚本一致）；--full 和 --quick 同时传时以 --full 为准")
-	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）")
+	sample := flag.Int("sample", 1, "全样本模式每个 /24 段取样的代表 IP 数（默认 1，全样本约 5956 个 IP）")
+	sampleMode := flag.String("sample-mode", "random", "全样本取样模式：random（每 /24 随机取代表 IP，每次运行都不同；默认）或 fixed（固定均匀取点，可复现）")
+	flag.Bool("quick", false, "快速模式：每 CIDR 随机取样（默认就是快速模式，加不加 --quick 一样）")
+	full := flag.Bool("full", false, "全样本模式：每 /24 段取 1 个代表 IP（约 5956 个）；不加 --full 时默认是快速模式")
+	perRange := flag.Int("per-range", 8, "快速模式每 CIDR 随机取样数（默认 8，共约 120 个，和 iSH 脚本一致；面板默认 40）")
+	timeoutSec := flag.Int("timeout", 2, "TCP 连接超时时间（秒）；被 --timeout-ms 覆盖")
+	timeoutMs := flag.Int("timeout-ms", 0, "TCP 连接超时时间（毫秒，0 = 用 --timeout 的秒数）")
+	probePort := flag.Int("port", 443, "探测端口")
+	probes := flag.Int("probes", 5, "每 IP 探测次数（算平均/最低延迟、抖动、丢包）")
+	concurrency := flag.Int("concurrency", 100, "扫描并发（面板默认 200）")
+	lossCap := flag.Int("loss-cap", 20, "丢包上限（%），超过的 IP 淘汰")
+	latencyCap := flag.Int("latency-cap", 0, "平均延迟上限（ms，0 = 不限）")
 	outDir := flag.String("out", ".", "输出目录（result.csv 和 best.txt）")
 	ipv6 := flag.Bool("ipv6", false, "同时测试 Cloudflare IPv6 段")
-	domain := flag.String("domain", "rncdn.10jqka.de5.net", "SNI 验证域名（默认 rncdn.10jqka.de5.net）：只保留对这个域名能通的 IP（测速前逐个验证，WS 节点回 400 即为通）；传自定义域名则验证那个域名；传空字符串则不验证。例：--domain example.com")
+	domain := flag.String("domain", "rncdn.10jqka.de5.net", "SNI 验证域名（默认 rncdn.10jqka.de5.net）：只保留对这个域名能通的 IP；传自定义域名则验证那个域名；传空字符串则不验证")
+	domainPath := flag.String("domain-path", "/", "域名验证路径")
+	domainCandidates := flag.Int("domain-candidates", 100, "域名验证候选数（按延迟取前 N 个验证）")
+	speedMB := flag.Int("speed-mb", 20, "测速数据量（MB）")
+	speedTimeout := flag.Int("speed-timeout", 15, "测速时长上限（秒）")
+	speedConcurrency := flag.Int("speed-concurrency", 1, "测速并发（1 = 单并发，最接近真实单线程速度）")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintln(out, "Cloudflare IP 优选工具（Windows 命令行版）")
+		fmt.Fprintln(out, "Cloudflare IP 优选工具（Windows 版）")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "用法:")
-		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe [--region 亚太] [--top 10] [--sample 1] [--timeout 2] [--out .] [--ipv6] [--domain 域名]")
-		fmt.Fprintln(out, "  默认流程（和 iSH 脚本一致）：快速模式，每 CIDR 随机取 8 个 IP，共约 120 个，")
-		fmt.Fprintln(out, "  先测延迟选可用 IP，再按延迟排序取前 10 个测速，几分钟跑完；")
-		fmt.Fprintln(out, "  每次运行取样都不同，结果不可复现；快速模式默认不筛选地区（除非你自己传 --region）。")
-		fmt.Fprintln(out, "  加 --full 改成全样本模式：每个 /24 段取 1 个代表 IP，共约 5956 个，默认筛亚太，跑得更久；")
-		fmt.Fprintln(out, "  全样本默认随机取样（--sample-mode random）：每个 /24 随机取一个代表 IP，")
-		fmt.Fprintln(out, "  每次运行都不同；想固定下来可复现就加 --sample-mode fixed。")
-		fmt.Fprintln(out, "  默认对 rncdn.10jqka.de5.net 验证 SNI：只保留对该域名能通的 IP，")
-		fmt.Fprintln(out, "  避免筛出测速很快、但你的域名在它上面不通的 IP（2026-12-01 教训：")
-		fmt.Fprintln(out, "  162.159.48.128 对 rncdn.10jqka.de5.net 就不通）。")
-		fmt.Fprintln(out, "  想验证别的域名就加 --domain 自定义域名；想跳过验证就加 --domain \"\"。")
+		fmt.Fprintln(out, "  双击运行（不传参数）      打开可视化面板：浏览器里调选项、看结果，和截图/iOS 版一样的配置面板")
+		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe --gui            同上，显式打开面板")
+		fmt.Fprintln(out, "  cf-opt-ip-windows-amd64.exe --cli [参数]     命令行模式，输出 result.csv 和 best.txt")
+		fmt.Fprintln(out, "  传了扫描参数（如 --full）时自动走命令行模式。")
 		fmt.Fprintln(out, "")
-		fmt.Fprintln(out, "不传任何参数时使用全部默认值，可直接双击运行。")
+		fmt.Fprintln(out, "默认规则（面板和命令行一致）：只测 Cloudflare 官方网段；每 IP 多次探测算延迟/抖动/丢包；")
+		fmt.Fprintln(out, "再做 443 TLS 握手测试（握手不通淘汰）；默认对 rncdn.10jqka.de5.net 验证 SNI，")
+		fmt.Fprintln(out, "只保留对该域名能通的 IP；最后按下载速度排序。")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "参数:")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
-	// 默认就是快速模式（和 iSH 脚本一致），只有明确传 --full 才跑全样本；--quick 保留兼容。
-	isQuick := !*full
+	// Windows 双击运行（不传参数）= 可视化面板；传了扫描参数或 --cli = 命令行。
+	// Linux/iSH 不传参数保持旧行为（命令行快速扫描），--gui 可强制打开面板。
+	if !*cli && (*gui || (flag.NFlag() == 0 && runtime.GOOS == "windows")) {
+		return serveGUI(*listen, !*noBrowser)
+	}
 
-	// 快速模式默认不筛选地区：用户没明确传 --region 时，快速模式把地区改成全部。
+	isQuick := !*full
 	regionSet := false
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "region" {
 			regionSet = true
 		}
 	})
-	*regionRaw = effectiveRegion(*regionRaw, isQuick, regionSet)
+	region := effectiveRegion(*regionRaw, isQuick, regionSet)
 
 	if *sampleMode != "random" && *sampleMode != "fixed" {
 		return fmt.Errorf("--sample-mode 只能是 random 或 fixed，当前值：%q", *sampleMode)
 	}
-	if *sample < 1 {
-		*sample = 1
+	timeout := *timeoutMs
+	if timeout <= 0 {
+		timeout = *timeoutSec * 1000
 	}
-	if *top < 1 {
-		*top = 1
+	mode := "quick"
+	if !isQuick {
+		mode = "full"
 	}
-	if *timeoutSec < 1 {
-		*timeoutSec = 2
+	cfg := Config{
+		Mode:                 mode,
+		SamplesPerRange:      *perRange,
+		SamplePer24:          *sample,
+		SampleMode:           *sampleMode,
+		UseIPv4:              true,
+		UseIPv6:              *ipv6,
+		Port:                 *probePort,
+		TimeoutMs:            timeout,
+		ProbesPerIP:          *probes,
+		Concurrency:          *concurrency,
+		LossCapPercent:       *lossCap,
+		LatencyCapMs:         *latencyCap,
+		DomainValidation:     *domain != "",
+		Domain:               *domain,
+		ValidationPath:       *domainPath,
+		ValidationCandidates: *domainCandidates,
+		SpeedCandidates:      *top,
+		SpeedDataMB:          *speedMB,
+		SpeedDurationSec:     *speedTimeout,
+		SpeedConcurrency:     *speedConcurrency,
+		Region:               region,
 	}
-	tcpTimeout := time.Duration(*timeoutSec) * time.Second
-	rf := parseRegionFilter(*regionRaw)
 
-	regionText := "全部"
-	if rf.enabled {
-		if rf.label != "" {
-			regionText = rf.label
-		} else {
-			keys := make([]string, 0, len(rf.codes))
-			for code := range rf.codes {
-				keys = append(keys, code)
+	fmt.Println("=== Cloudflare IP 优选工具（命令行模式）===")
+	fmt.Printf("参数: mode=%s per-range=%d sample=%d top=%d port=%d timeout=%dms probes=%d concurrency=%d loss-cap=%d%% latency-cap=%dms ipv6=%v region=%s domain=%s out=%s\n",
+		mode, cfg.SamplesPerRange, cfg.SamplePer24, cfg.SpeedCandidates, cfg.Port, cfg.TimeoutMs,
+		cfg.ProbesPerIP, cfg.Concurrency, cfg.LossCapPercent, cfg.LatencyCapMs, cfg.UseIPv6, region, cfg.Domain, *outDir)
+
+	lastStage := ""
+	lastPct := -1
+	update := func(s ScanState) {
+		if s.Stage != "" && s.Stage != lastStage {
+			fmt.Printf("\n[%s] %s\n", s.Stage, s.Message)
+			lastStage = s.Stage
+			lastPct = -1
+			return
+		}
+		if s.Progress >= 0 {
+			pct := int(s.Progress * 10)
+			if pct != lastPct {
+				fmt.Printf("  %s\n", s.Message)
+				lastPct = pct
 			}
-			sort.Strings(keys)
-			regionText = strings.Join(keys, ",")
 		}
 	}
 
-	fmt.Println("=== Cloudflare IP 优选工具 ===")
-	modeText := "快速"
-	if !isQuick {
-		modeText = "全样本"
-	}
-	fmt.Printf("参数: mode=%s sample=%d  top=%d  timeout=%ds  ipv6=%v  region=%s  out=%s  sample-mode=%s\n",
-		modeText, *sample, *top, *timeoutSec, *ipv6, regionText, *outDir, *sampleMode)
-	fmt.Println()
-
-	ips, err := collectIPs(*sample, *ipv6, isQuick, *sampleMode)
+	results, err := runScan(context.Background(), cfg, update)
 	if err != nil {
 		return err
 	}
-
-	fmt.Printf("第 1 步：测延迟，选可用 IP（TCP 443 + cdn-cgi/trace，并发 %d，TCP 超时 %ds）...\n", latencyConcurrency, *timeoutSec)
-	results := probeAll(ips, tcpTimeout)
-	fmt.Printf("延迟测试完成：保留 %d/%d 个可用 IP（TCP 和 trace 都失败的已丢弃）\n", len(results), len(ips))
-	if len(results) == 0 {
-		return fmt.Errorf("没有可用 IP，可能是当前网络无法连接 Cloudflare")
-	}
-
-	if rf.enabled {
-		filtered := filterByRegion(results, rf)
-		fmt.Printf("第 2 步：筛选地区（%s）后剩余 %d 个 IP\n", regionText, len(filtered))
-		results = filtered
-		if len(results) == 0 {
-			return fmt.Errorf("地区筛选后没有可用 IP，请检查 --region 参数")
-		}
-	} else {
-		printRegionSummary(results)
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].LatencyMs != results[j].LatencyMs {
-			return results[i].LatencyMs < results[j].LatencyMs
-		}
-		return results[i].IP < results[j].IP
-	})
-
-	// 第 2.5 步：验证域名 SNI（只在传了 --domain 时跑）。按延迟从低到高验
-	// 最多 100 个候选，凑够 top 个能通的为止；能通 = 握手成功且 HTTP 状态
-	// 为 200/301/302/400（WS 节点对 GET / 回 400 就是通了）。
-	if *domain != "" {
-		fmt.Printf("第 2.5 步：验证域名 SNI（%s），按延迟从低到高验，最多验 100 个候选，凑够 %d 个能通的为止...\n", *domain, *top)
-		filtered, checked := checkDomainBatch(results, *domain, *top)
-		fmt.Printf("SNI 验证完成：验了 %d 个候选，能通 %d 个\n", checked, len(filtered))
-		if len(filtered) == 0 {
-			return fmt.Errorf("验过的 %d 个 IP 没有一个能通 %s：可能域名写错、域名不在 Cloudflare 上，或当前网络下这些节点都不带这个域名；试试 --region 全部 再跑一次，或直接用域名直连", checked, *domain)
-		}
-		results = filtered
-	}
-
-	if len(results) > *top {
-		results = results[:*top]
-	}
-
-	fmt.Printf("第 3 步：按延迟排序，取前 %d 个 IP 测速，每个下载 20MB，单 IP 上限 15 秒...\n", len(results))
-	for i := range results {
-		speed, bytes, err := speedViaIP(results[i].IP, speedPerIPLimit)
-		results[i].SpeedMBs = speed
-		results[i].SpeedBytes = bytes
-		if err != nil {
-			fmt.Printf("  [%d/%d] %-39s 测速失败: %v\n", i+1, len(results), results[i].IP, err)
-			continue
-		}
-		fmt.Printf("  [%d/%d] %-39s 下载 %.2f MB，速度 %.2f MB/s\n",
-			i+1, len(results), results[i].IP, float64(bytes)/1e6, speed)
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].SpeedMBs != results[j].SpeedMBs {
-			return results[i].SpeedMBs > results[j].SpeedMBs
-		}
-		if results[i].LatencyMs != results[j].LatencyMs {
-			return results[i].LatencyMs < results[j].LatencyMs
-		}
-		return results[i].IP < results[j].IP
-	})
-
-	printRanking(results, *domain)
-	paths, err := writeOutputs(*outDir, results, *domain)
+	printRanking(results, cfg.Domain)
+	paths, err := writeOutputs(*outDir, results, cfg.Domain)
 	if err != nil {
 		return err
 	}
@@ -323,62 +289,6 @@ func shouldPause() bool {
 		return false
 	}
 	return info.Mode()&os.ModeCharDevice != 0
-}
-
-func collectIPs(sample int, withIPv6 bool, quick bool, sampleMode string) ([]string, error) {
-	fmt.Println("正在获取 Cloudflare 官方 IP 段...")
-	v4, err := getCIDRs(4)
-	if err != nil {
-		return nil, fmt.Errorf("获取 IPv4 段失败: %w", err)
-	}
-	fmt.Printf("IPv4 段：%d 个\n", len(v4))
-	cidrs := append([]string(nil), v4...)
-
-	if withIPv6 {
-		v6, err := getCIDRs(6)
-		if err != nil {
-			fmt.Printf("警告：获取 IPv6 段失败，将只测试 IPv4：%v\n", err)
-		} else {
-			fmt.Printf("IPv6 段：%d 个\n", len(v6))
-			cidrs = append(cidrs, v6...)
-		}
-	}
-
-	seen := make(map[string]bool)
-	var ips []string
-	random := sampleMode == "random"
-	var rnd *rand.Rand
-	if random {
-		rnd = rand.New(rand.NewSource(time.Now().UnixNano()))
-	}
-	for _, cidr := range cidrs {
-		var sampled []string
-		if quick {
-			// 快速模式：每 CIDR 随机取 8 个 IP（随机 /24 子段 + 随机主机），每次运行都不同
-			if p, err := netip.ParsePrefix(cidr); err == nil {
-				sampled = sampleRandom(p.Masked(), 8)
-			}
-		} else {
-			sampled = samplePrefix(cidr, sample, random, rnd)
-		}
-		for _, ip := range sampled {
-			if !seen[ip] {
-				seen[ip] = true
-				ips = append(ips, ip)
-			}
-		}
-	}
-	if quick {
-		fmt.Printf("快速模式：每 CIDR 随机取样 8 个 IP（每次运行都不同），共得到 %d 个待测 IP\n", len(ips))
-	} else if random {
-		fmt.Printf("全样本（随机取样）：每 /24 段随机取 %d 个代表 IP，共得到 %d 个待测 IP（每次运行都不同）\n", sample, len(ips))
-	} else {
-		fmt.Printf("全样本（固定取样）：每 /24 段取样 %d 个代表 IP，共得到 %d 个待测 IP（覆盖全部 /24 段，每次运行相同）\n", sample, len(ips))
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("没有采样到任何 IP")
-	}
-	return ips, nil
 }
 
 func getCIDRs(version int) ([]string, error) {
@@ -676,164 +586,6 @@ func sampleRandom(p netip.Prefix, k int) []string {
 	return out
 }
 
-func probeAll(ips []string, tcpTimeout time.Duration) []probeResult {
-	jobs := make(chan string)
-	results := make(chan probeResult, len(ips))
-	var wg sync.WaitGroup
-	var processed atomic.Int64
-
-	workers := latencyConcurrency
-	if workers > len(ips) {
-		workers = len(ips)
-	}
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ip := range jobs {
-				if r, ok := probeIP(ip, tcpTimeout); ok {
-					results <- r
-				}
-				n := processed.Add(1)
-				if n == int64(len(ips)) || n%100 == 0 {
-					fmt.Printf("  延迟测试进度：%d/%d\n", n, len(ips))
-				}
-			}
-		}()
-	}
-	for _, ip := range ips {
-		jobs <- ip
-	}
-	close(jobs)
-	wg.Wait()
-	close(results)
-
-	out := make([]probeResult, 0, len(ips))
-	for r := range results {
-		out = append(out, r)
-	}
-	return out
-}
-
-func probeIP(ip string, tcpTimeout time.Duration) (probeResult, bool) {
-	r := probeResult{IP: ip}
-
-	tcpStart := time.Now()
-	conn, tcpErr := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), tcpTimeout)
-	tcpMs := float64(time.Since(tcpStart).Microseconds()) / 1000.0
-	tcpOK := tcpErr == nil
-	if tcpOK {
-		_ = conn.Close()
-	}
-
-	colo, loc, traceDur, traceErr := traceViaIP(ip, traceHTTPTimeout)
-	traceOK := traceErr == nil
-	if !tcpOK && !traceOK {
-		return r, false
-	}
-
-	r.Colo = colo
-	r.Loc = loc
-	if tcpOK {
-		r.LatencyMs = tcpMs
-	} else {
-		r.LatencyMs = float64(traceDur.Microseconds()) / 1000.0
-	}
-	return r, true
-}
-
-func traceViaIP(ip string, timeout time.Duration) (string, string, time.Duration, error) {
-	client := newIPClient(ip, timeout)
-	req, err := http.NewRequest("GET", traceURL, nil)
-	if err != nil {
-		return "", "", 0, err
-	}
-	req.Header.Set("User-Agent", "cf-opt-ip/1.0")
-
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", time.Since(start), err
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	elapsed := time.Since(start)
-	if err != nil {
-		return "", "", elapsed, err
-	}
-
-	colo, loc := "", ""
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "colo=") {
-			colo = strings.TrimSpace(strings.TrimPrefix(line, "colo="))
-		}
-		if strings.HasPrefix(line, "loc=") {
-			loc = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
-		}
-	}
-	if colo == "" {
-		return "", "", elapsed, fmt.Errorf("trace 未返回 colo")
-	}
-	return colo, loc, elapsed, nil
-}
-
-func newIPClient(ip string, timeout time.Duration) *http.Client {
-	return newIPClientForHost(ip, traceHost, timeout)
-}
-
-func speedViaIP(ip string, limit time.Duration) (float64, int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
-		},
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-			ServerName:         traceHost,
-		},
-		ForceAttemptHTTP2: true,
-		DisableKeepAlives: true,
-	}
-	client := &http.Client{Transport: transport}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	req.Header.Set("User-Agent", "cf-opt-ip/1.0")
-	req.Header.Set("Cache-Control", "no-cache")
-
-	start := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer resp.Body.Close()
-
-	counter := &countingWriter{}
-	_, copyErr := io.Copy(counter, resp.Body)
-	elapsed := time.Since(start).Seconds()
-	bytes := counter.n
-
-	if bytes == 0 {
-		if copyErr != nil {
-			return 0, 0, copyErr
-		}
-		return 0, 0, fmt.Errorf("下载到 0 字节")
-	}
-	if elapsed <= 0 {
-		elapsed = 0.001
-	}
-	// 即使因为 15 秒上限被截断，也按已下载字节数计算速度。
-	return float64(bytes) / 1e6 / elapsed, bytes, nil
-}
-
 // sniStatusPass 判断对某域名的一次验证是否算“通”：握手成功且 HTTP 状态
 // 为 200/301/302/400。WS 节点对 GET / 回 400 就是通了；403 表示该边缘
 // 节点不带这个域名的配置，404/5xx/526 同样不算通，0 表示没拿到响应。
@@ -844,97 +596,6 @@ func sniStatusPass(code int) bool {
 	default:
 		return false
 	}
-}
-
-// checkDomainViaIP 对单个 IP 做 SNI 验证：直连该 IP 的 443，SNI 和 Host
-// 均为 domain，GET https://domain/，返回 HTTP 状态码；连不上或握手失败
-// 返回 0。注意 InsecureSkipVerify 只跳过证书校验，握手本身仍按 SNI 走。
-func checkDomainViaIP(ip, domain string, timeout time.Duration) int {
-	client := newIPClientForHost(ip, domain, timeout)
-	req, err := http.NewRequest("GET", "https://"+domain+"/", nil)
-	if err != nil {
-		return 0
-	}
-	req.Header.Set("User-Agent", "cf-opt-ip/1.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-	return resp.StatusCode
-}
-
-func newIPClientForHost(ip, host string, timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: timeout}
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
-		},
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-			ServerName:         host,
-		},
-		ForceAttemptHTTP2: true,
-		DisableKeepAlives: true,
-	}
-	return &http.Client{Transport: transport, Timeout: timeout}
-}
-
-// checkDomainBatch 对按延迟排好序的候选 IP 做 SNI 验证（并发 20，单 IP
-// 超时 5 秒），最多验前 100 个，返回能通的 IP（仍按延迟排序、最多 want
-// 个）和实际验的个数。
-func checkDomainBatch(sorted []probeResult, domain string, want int) ([]probeResult, int) {
-	const maxCheck = 100
-	const workers = 20
-	n := len(sorted)
-	if n > maxCheck {
-		n = maxCheck
-	}
-	type verdict struct {
-		idx  int
-		code int
-	}
-	jobs := make(chan int)
-	out := make(chan verdict, n)
-	var wg sync.WaitGroup
-	for i := 0; i < workers && i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				code := checkDomainViaIP(sorted[idx].IP, domain, 5*time.Second)
-				out <- verdict{idx: idx, code: code}
-			}
-		}()
-	}
-	for i := 0; i < n; i++ {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
-	close(out)
-
-	passed := make([]probeResult, 0, want)
-	for v := range out {
-		if sniStatusPass(v.code) {
-			r := sorted[v.idx]
-			r.SNIStatus = v.code
-			passed = append(passed, r)
-		}
-	}
-	// 并发返回顺序不定，按延迟重新排好；只留前 want 个。
-	sort.Slice(passed, func(i, j int) bool {
-		if passed[i].LatencyMs != passed[j].LatencyMs {
-			return passed[i].LatencyMs < passed[j].LatencyMs
-		}
-		return passed[i].IP < passed[j].IP
-	})
-	if len(passed) > want {
-		passed = passed[:want]
-	}
-	return passed, n
 }
 
 // effectiveRegion 决定最终用的地区：快速模式默认不筛选地区（= 全部），
@@ -1063,18 +724,12 @@ func regionLabel(colo string) string {
 func printRanking(results []probeResult, domain string) {
 	fmt.Println()
 	fmt.Println("测速排名（按速度从高到低，速度相同则延迟低者优先）：")
-	if domain != "" {
-		fmt.Printf("%-4s %-39s %-18s %12s %12s %10s\n", "排名", "IP", "地区/colo", "延迟(ms)", "速度(MB/s)", "SNI")
-		fmt.Println(strings.Repeat("-", 104))
-		for i, r := range results {
-			fmt.Printf("%-4d %-39s %-18s %12.1f %12.2f %10d\n", i+1, r.IP, regionLabel(r.Colo), r.LatencyMs, r.SpeedMBs, r.SNIStatus)
-		}
-		return
-	}
-	fmt.Printf("%-4s %-39s %-18s %12s %12s\n", "排名", "IP", "地区/colo", "延迟(ms)", "速度(MB/s)")
-	fmt.Println(strings.Repeat("-", 92))
+	fmt.Printf("%-4s %-39s %-18s %10s %8s %7s %9s %12s %6s\n",
+		"排名", "IP", "地区/colo", "延迟(ms)", "抖动", "丢包", "TLS(ms)", "速度(MB/s)", "SNI")
+	fmt.Println(strings.Repeat("-", 118))
 	for i, r := range results {
-		fmt.Printf("%-4d %-39s %-18s %12.1f %12.2f\n", i+1, r.IP, regionLabel(r.Colo), r.LatencyMs, r.SpeedMBs)
+		fmt.Printf("%-4d %-39s %-18s %10.1f %8.1f %6.0f%% %9.0f %12.2f %6d\n",
+			i+1, r.IP, regionLabel(r.Colo), r.LatencyMs, r.JitterMs, r.LossPercent, r.TLSMs, r.SpeedMBs, r.SNIStatus)
 	}
 }
 
@@ -1089,10 +744,7 @@ func writeOutputs(outDir string, results []probeResult, domain string) ([]string
 		return nil, fmt.Errorf("创建 result.csv 失败: %w", err)
 	}
 	w := csv.NewWriter(f)
-	header := []string{"ip", "colo", "latency_ms", "speed_mbps"}
-	if domain != "" {
-		header = append(header, "sni_http")
-	}
+	header := []string{"ip", "colo", "latency_ms", "min_latency_ms", "jitter_ms", "loss_percent", "tls_ms", "speed_mbps", "sni_http"}
 	if err := w.Write(header); err != nil {
 		f.Close()
 		return nil, err
@@ -1102,10 +754,12 @@ func writeOutputs(outDir string, results []probeResult, domain string) ([]string
 			r.IP,
 			r.Colo,
 			fmt.Sprintf("%.1f", r.LatencyMs),
+			fmt.Sprintf("%.1f", r.MinLatencyMs),
+			fmt.Sprintf("%.1f", r.JitterMs),
+			fmt.Sprintf("%.0f", r.LossPercent),
+			fmt.Sprintf("%.0f", r.TLSMs),
 			fmt.Sprintf("%.3f", r.SpeedMBs),
-		}
-		if domain != "" {
-			record = append(record, fmt.Sprintf("%d", r.SNIStatus))
+			fmt.Sprintf("%d", r.SNIStatus),
 		}
 		if err := w.Write(record); err != nil {
 			f.Close()

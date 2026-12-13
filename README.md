@@ -1,26 +1,28 @@
 # cf-opt-ip · Cloudflare IP 优选工具
 
-一个单文件命令行工具：拉取 Cloudflare 官方 IP 段，全样本测延迟、筛地区、再测速，帮你挑出**当前网络下**最快的 Cloudflare IP。
+一个单文件工具：拉取 Cloudflare 官方 IP 段，测延迟、验域名、再测速，帮你挑出**当前网络下**最快的 Cloudflare IP。Windows 版双击打开可视化配置面板（浏览器界面），和 iOS 版 [cf-opt-ip-ios](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip-ios) 同一套规则、同一套选项；命令行模式保留，iPhone 上可用 iSH 脚本/二进制。
 
 ## 下载
 
-在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.5.1](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.5.1)：
+在仓库首页右侧的 **[Releases（发行版）](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases)** 里下载，最新版是 [v1.6.0](https://github.com/sghdgbbxhshjhsd-pixel/cf-opt-ip/releases/tag/v1.6.0)：
 
 | 文件 | 用在哪 | 怎么用 |
 |---|---|---|
-| `cf-opt-ip-windows-amd64.exe` | Windows 电脑（64 位） | 双击就能跑 |
-| `cf-opt-ip-windows-386.exe` | Windows 电脑（32 位） | 双击就能跑 |
-| `cf-opt-ip-ish-386` | iPhone（iSH） | iSH 里 `chmod +x` 后直接跑 |
+| `cf-opt-ip-windows-amd64.exe` | Windows 电脑（64 位） | 双击打开可视化面板 |
+| `cf-opt-ip-windows-386.exe` | Windows 电脑（32 位） | 双击打开可视化面板 |
+| `cf-opt-ip-ish-386` | iPhone（iSH） | iSH 里 `chmod +x` 后直接跑（命令行） |
 | `cf-opt-ip-ish.sh` | iPhone（iSH） | iSH 里 `sh cf-opt-ip-ish.sh`，纯 shell + curl，不需要任何二进制文件 |
 
 详细用法往下看。
 
-流程分三步走：
+流程分四步走（面板和命令行一致）：
 
-1. **第 1 步，测延迟选可用 IP**：从 `https://www.cloudflare.com/ips-v4` 拉取官方 IPv4 段（失败时用 `https://api.cloudflare.com/client/v4/ips` 备用接口），**默认是快速模式（和 iSH 脚本一致）：每 CIDR 随机取 8 个 IP，共约 120 个，每次运行取样都不同**；想跑全样本就加 `--full`，把每个段拆成 /24 子段，每个 /24 随机取 1 个代表 IP（默认随机取样，每次运行都不同；想固定下来可复现就加 `--sample-mode fixed`），15 个官方段共覆盖 5956 个 /24 段。每个 IP 直连 TCP 443 测延迟，再请求 `https://<IP>/cdn-cgi/trace`（Host / SNI 均为 `speed.cloudflare.com`）拿到 `colo=` 机场代码，两个都失败的 IP 直接丢弃。
-2. **第 2 步，筛地区**：全样本模式默认只留**亚太热门地区**：香港 HKG、新加坡 SIN、日本东京 NRT/HND、日本大阪 KIX、韩国首尔 ICN，共 6 个机场码；快速模式默认不筛地区（除非你自己传 `--region`）。
-3. **第 2.5 步，验证域名 SNI（默认对 `rncdn.10jqka.de5.net`；传 `--domain ""` 则跳过）**：按延迟从低到高，对每个候选 IP 做一次 SNI 握手（`curl --resolve "域名:443:IP" https://域名/`），只保留返回 200/301/302/400 的 IP。WS 节点对 `GET /` 回 400 就是通了；403、超时、握手失败的直接丢弃。最多验 100 个候选，凑够 `--top` 个能通的为止。
-4. **第 3 步，按延迟排序再测速**：亚太 IP 按延迟从低到高排，取前 N 个（默认 10 个），每个下载 20 MB（`speed.cloudflare.com/__down?bytes=20000000`，单 IP 上限 15 秒），算出 MB/s，最后按速度、再按延迟排序输出。
+1. **官方网段取样**：从 `https://www.cloudflare.com/ips-v4` 拉取官方段（失败时用 `https://api.cloudflare.com/client/v4/ips` 备用接口），只测官方段，不掺社区列表。**快速扫描**每段随机抽样（面板默认每段 40 个、约 600 候选；命令行默认每段 8 个、约 120 个，和 iSH 脚本一致），每次运行取样都不同；**高覆盖**把每个段拆成 /24 子段、每 /24 随机取 1 个代表 IP，15 个官方 IPv4 段共覆盖 5956 个 /24。IPv6 段可勾选同测。
+2. **延迟测试 + TLS 握手**：每个 IP 对探测端口（默认 443）做多次 TCP 探测（默认 5 次），算平均/最低延迟、抖动、丢包，超过丢包上限（默认 20%）或平均延迟上限直接淘汰；再做一次 TLS 握手测试（SNI `speed.cloudflare.com`，同时取 `colo=` 机房代码），**握手不通直接淘汰**——裸 TCP 能连但 TLS 不通的 IP，对 VLESS+WS+TLS 节点没用。
+3. **域名验证（默认对 `rncdn.10jqka.de5.net`，可关）**：按延迟从低到高验最多 100 个候选（可调），以该域名为 SNI/Host 发 HTTPS 请求，只保留返回 200/301/302/400 的 IP。WS 节点对 `GET /` 回 400 就是通了。
+4. **下载测速**：取前 N 个（默认 10 个）下载测速（默认每 IP 20 MB、时长上限 15 秒、单并发），最后按速度、再按延迟排序。面板里有概览卡片、排名表（延迟/抖动/丢包/TLS/速度条/机房），可复制 CSV、IP 列表、最佳 IP，最近一次结果会保存。
+
+面板默认**不按机房筛选**：延迟和速度都是从你当前网络实测的，排序本身已包含距离和路由影响。命令行 `--full` 仍保留旧的地区筛选（默认亚太，`--region 全部` 关闭）。
 
 ## 为什么要验证域名（`--domain`）
 
@@ -56,49 +58,63 @@ sh cf-opt-ip-ish.sh --domain ""
 
 | 文件 | 说明 |
 |---|---|
-| `cf-opt-ip-windows-amd64.exe` | Windows 版，单文件，双击就能跑（见下） |
+| `cf-opt-ip-windows-amd64.exe` | Windows 版，单文件，双击打开可视化面板（见下） |
 | `cf-opt-ip-ish-386` | iSH（iPhone）版，32 位静态编译（见下） |
 | `cf-opt-ip-ish.sh` | iSH 版脚本，纯 shell + curl，不需要任何二进制文件 |
-| `main.go`、`main_test.go`、`go.mod` | Go 源码（Go 1.25，标准库 only，无第三方依赖） |
+| `main.go`、`engine.go`、`web.go`、`*_test.go`、`go.mod` | Go 源码（Go 1.25，标准库 only，无第三方依赖） |
+
 
 ## Windows 上怎么用
 
 不需要装 Go、Python，不需要管理员权限，Windows 10 / 11 双击就能跑。
 
-- **双击运行**：直接双击 `cf-opt-ip-windows-amd64.exe`，全部用默认值（快速模式约 120 个 IP、默认不筛地区、测速前 10 个，和 iSH 脚本一致），几分钟跑完，跑完按回车退出。同目录下生成 `result.csv` 和 `best.txt`。想跑全样本（约 5956 个 IP、默认筛亚太）就加 `--full`，跑得更久。
-- **命令行运行**：在文件所在目录按住 Shift 点右键 → “在此处打开 PowerShell / 命令行窗口”，或按 Win+R 输入 `cmd` 后 `cd` 到该目录：
+- **双击运行 = 可视化面板**：双击 `cf-opt-ip-windows-amd64.exe`，会自动打开浏览器面板（本地地址 `http://127.0.0.1:随机端口/`），左侧调选项、右侧看进度和结果，关掉黑色控制台窗口即退出。面板选项：取样模式（快速扫描/高覆盖）、IPv4/IPv6 网段、每段抽样、探测端口、单次超时、每 IP 探测次数、扫描并发、丢包上限、平均延迟上限、域名验证（开关/域名/路径/候选数）、下载测速（候选/数据量/时长/并发）。配置和最近一次结果保存在浏览器里，下次打开直接看。
+- **命令行运行**：传扫描参数或 `--cli` 走命令行，输出 `result.csv` 和 `best.txt`。在文件所在目录按住 Shift 点右键 → “在此处打开 PowerShell / 命令行窗口”，或按 Win+R 输入 `cmd` 后 `cd` 到该目录：
   ```cmd
-  cf-opt-ip-windows-amd64.exe
+  cf-opt-ip-windows-amd64.exe --cli
   cf-opt-ip-windows-amd64.exe --full
+  cf-opt-ip-windows-amd64.exe --per-range 40
   cf-opt-ip-windows-amd64.exe --region 全部
   cf-opt-ip-windows-amd64.exe --region 欧洲 --top 5
-  cf-opt-ip-windows-amd64.exe --region HKG,SIN --top 5
-  cf-opt-ip-windows-amd64.exe --region 香港 --top 10
   cf-opt-ip-windows-amd64.exe --ipv6 --top 5
-  cf-opt-ip-windows-amd64.exe --full --sample-mode fixed
+  cf-opt-ip-windows-amd64.exe --domain example.com
+  cf-opt-ip-windows-amd64.exe --domain ""
   cf-opt-ip-windows-amd64.exe --help
   ```
 
-### 参数
+### 命令行参数
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--region` | 亚太 | 地区筛选：地区组（`亚太`、`欧洲`、`北美`）、机场代码（`HKG,SIN`）、中文名（`香港`），`--region 全部` 不筛选 |
-| `--top` | 10 | 测速的 IP 数量（按延迟取前 N 个） |
-| `--sample` | 1 | 每个 /24 段取样的代表 IP 数；改成 2 就是每个 /24 取 2 个（约 11912 个 IP），跑得更久 |
-| `--sample-mode` | random | 全样本取样模式：`random`（每 /24 随机取代表 IP，每次运行都不同，默认）和 `fixed`（固定均匀取点，每次运行结果相同，可复现）；只影响全样本模式，快速模式始终随机 |
-| `--quick` | 关闭 | 快速模式：每 CIDR 随机取样 8 个 IP（共约 120 个，每次运行都不同，结果不可复现），适合 iSH 等慢速环境；默认不筛选地区（现在默认就是快速模式，加不加 `--quick` 一样） |
-| `--full` | 关闭 | 全样本模式：每 /24 段取 1 个代表 IP（约 5956 个），默认筛亚太；不加 `--full` 时默认是快速模式；和 `--quick` 同时传时以 `--full` 为准 |
-| `--timeout` | 2 | TCP 连接超时（秒） |
+| `--gui` | 关闭 | 打开可视化面板（双击不传参数默认就是面板） |
+| `--cli` | 关闭 | 强制命令行模式 |
+| `--full` | 关闭 | 高覆盖模式：每 /24 段取 1 个代表 IP（约 5956 个）；不加默认快速扫描 |
+| `--per-range` | 8 | 快速扫描每段随机取样数（面板默认 40） |
+| `--sample` | 1 | 高覆盖每 /24 取样数 |
+| `--sample-mode` | random | 高覆盖取样：`random`（每次不同，默认）或 `fixed`（可复现） |
+| `--port` | 443 | 探测端口 |
+| `--timeout` / `--timeout-ms` | 2 秒 | 单次 TCP 探测超时 |
+| `--probes` | 5 | 每 IP 探测次数（算延迟/抖动/丢包） |
+| `--concurrency` | 100 | 扫描并发（面板默认 200） |
+| `--loss-cap` | 20 | 丢包上限 % |
+| `--latency-cap` | 0 | 平均延迟上限 ms，0 不限 |
+| `--domain` | rncdn.10jqka.de5.net | SNI 验证域名；传空不验证 |
+| `--domain-path` | / | 域名验证路径 |
+| `--domain-candidates` | 100 | 域名验证候选数 |
+| `--top` | 10 | 测速候选数 |
+| `--speed-mb` | 20 | 测速数据量 MB |
+| `--speed-timeout` | 15 | 测速时长上限秒 |
+| `--speed-concurrency` | 1 | 测速并发 |
+| `--region` | 亚太 | 地区筛选（仅命令行；快速扫描默认不筛，除非明确传） |
+| `--ipv6` | 关闭 | 同时测试 IPv6 段 |
 | `--out` | 当前目录 | 输出目录（`result.csv` 和 `best.txt`） |
-| `--ipv6` | 关闭 | 同时测试 Cloudflare IPv6 段 |
-| `--domain` | rncdn.10jqka.de5.net | SNI 验证域名：只保留对这个域名能通的 IP；WS 节点回 400 即为通。传自定义域名则验证那个；传空则不验证 |
 
-### 输出文件
+### 输出文件（命令行模式）
 
-- `result.csv`：`ip,colo,latency_ms,speed_mbps`，测速过的 IP 全表。注意：列名是 `speed_mbps`，但数值单位实际是 **MB/s**（兆字节/秒）。
-- `best.txt`：前 3 名，每行一个，含 IP、地区、延迟、速度。
-- 控制台会打印排名表：IP、地区/colo、延迟 ms、速度 MB/s。
+- `result.csv`：`ip,colo,latency_ms,min_latency_ms,jitter_ms,loss_percent,tls_ms,speed_mbps,sni_http`，测速过的 IP 全表。注意：列名是 `speed_mbps`，但数值单位实际是 **MB/s**（兆字节/秒）。
+- `best.txt`：前 3 名，每行一个，含 IP、地区、延迟、速度、SNI 结果。
+- 控制台会打印排名表：IP、地区/colo、延迟、抖动、丢包、TLS、速度、SNI。
+- 面板模式不写文件，结果在页面里复制 CSV / IP 列表 / 最佳 IP。
 
 ### 地区（colo）代码是什么意思
 
